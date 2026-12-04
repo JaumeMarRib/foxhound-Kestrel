@@ -410,11 +410,27 @@ fn our_memory_text() -> String {
     let [staging, uploads, shared] = crate::pool::pc_pools();
     let trims = super::ALLOCATOR_TRIMS[0].load(Relaxed) + super::ALLOCATOR_TRIMS[1].load(Relaxed);
     let mb = |b: u64| b >> 20;
+    let windows = crate::shadow::window_places();
+    let place = |p: crate::shadow::WindowPlace| {
+        let [n, bytes, used, used_bytes] = windows.by[p as usize];
+        format!("{n} ({} MB), {used} used in the last second ({} MB)", mb(bytes), mb(used_bytes))
+    };
+    use crate::shadow::WindowPlace as W;
+    let windows_text = format!(
+        "windows outside buffers: on the card {}; in the PC's memory {}; mapped on the card {}; in place {}; tiled {};         the windows' card sides {} MB of at most {} MB",
+        place(W::Card),
+        place(W::Pc),
+        place(W::Mapped),
+        place(W::InPlace),
+        place(W::Tiled),
+        mb(windows.card_room[0]),
+        mb(windows.card_room[1]),
+    );
     format!(
         "{copies} host copies of {} MB of title memory; {} two-sided ({} tiled): {} MB on the CPU's sides ({} in the working \
         set), the sides shaders see {} MB in the card's memory and {} MB in the PC's, {} MB more for rounding to 64 KiB; \
         blocks in the PC's memory (of them free): staging of textures {} MB ({}), upload and scratch {} MB ({}), shared {} MB \
-        ({}); {trims} command allocators taken anew (VICTORY_ALLOCATOR_TRIM)",
+        ({}); {trims} command allocators taken anew (VICTORY_ALLOCATOR_TRIM); {windows_text}",
         mb(copied),
         sides.copies,
         sides.tiled,

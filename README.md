@@ -23,6 +23,7 @@ Measured on **RTX 5070 12 GB · Ryzen 9 5900X · 32 GB RAM** at **4K native Seri
 | 12-min traversal (median / p90) | 60.9 / 76.2 ms (16.4 fps) | **49.4 / 54.0 ms (20.2 fps)** | **+23% fps** (−11.5 ms) |
 | 12-min traversal frames >100 ms | 3.2% | **1.0%** | **−2.2 pp** |
 | 12-min worst stutter spike | 699 ms | **190 ms** | **−73%** |
+| VRAM usage (still scene, `POOL_SMALL_APART`) | 11.76 GB | **9.42 GB** | **−2.2 GB VRAM** |
 | Peak private RAM (32 GB host) | 30.2–31.1 GB | **28–29 GB** | **~2 GB lower** |
 | 51-min live playtest | — | **63,200 frames · 0 crashes** | **0 device removed** |
 
@@ -41,10 +42,10 @@ Measured on **RTX 5070 12 GB · Ryzen 9 5900X · 32 GB RAM** at **4K native Seri
 
 | Area | What it solves | Main changes |
 | :--- | :--- | :--- |
-| **Submission & CPU** | Cuts submission stalls, lock contention, and cross-CCD latency on Ryzen 9 | Guarded `PLACED_READS`, pooled write-back scratch (`SCRATCH_PLACED`), lock-free `JOURNAL_MIRROR` (#527/#528), per-thread retirement (`host/retire.rs`, #433), `COPY_UNLOCKED`, 4 KiB `GUARD_PAGES`, `ASK_NEAR`, soft `DUAL_CCD` |
-| **VRAM & RAM** | Reclaims dead VRAM space and avoids multi-GB GPU→CPU copy-backs | `REPACK` with 2-min retry cooldown, `RELEASE_STALE_SLOTS`, LRU send-buffer trimming, bounded read-back pool under low RAM, `SECTION_MB=16`, `ALIAS_DIRECT`, `TEXTURE_TURN_MAX=64`, `COPY_BACK=0` |
-| **Shaders & Stability** | Translates more wave64 compute shaders safely on 32-lane NVIDIA GPUs | Paired wave64 lowering capped at ≤120 VGPRs, indirect dispatches past 65,535 groups (`INDIRECT_BATCH=4`), dispatch pipeline priority, thin-list ordering, lighting/NaN guards, upstream fixes (#457, #499–#511, #525, #528, Darner #104) |
-| **Diagnostics & Launcher** | Ready out of the box with zero manual flag tuning | All winning defaults enabled in `foxhound-Kestrel.exe` and `scripts/play-kestrel.ps1`, plus per-frame `VICTORY_SLOW_FRAMES` profiler (`host/slow.rs`) |
+| **Submission & CPU** | Cuts submission stalls, lock contention, and cross-CCD latency on Ryzen 9 | Guarded `PLACED_READS`, pooled write-back scratch (`SCRATCH_PLACED`), lock-free `JOURNAL_MIRROR` (#527/#528), per-thread retirement (`host/retire.rs`, #433), `COPY_UNLOCKED`, `LATE_FENCE`, 4 KiB `GUARD_PAGES`, `ASK_NEAR`, soft `DUAL_CCD` |
+| **VRAM & RAM** | Cuts VRAM by **−2.2 GB**, stops fragmentation holes, and reduces working-set pressure | Small textures segregated into dedicated blocks (`POOL_SMALL=1` + `POOL_SMALL_APART=1`, wasted block space 1.82 → 0.48 GB), `REPACK` 2-min retry, `RELEASE_STALE_SLOTS`, `CACHE_FILES=1`, sliced sweeps, `WINDOW_ROOM=1`, `SECTION_MB=16`, `COPY_BACK=0` |
+| **Shaders & Stability** | Shortens heavy DXIL shaders by 9–21% and translates more wave64 compute safely | `SHADER_OPT=447` (`MASKED` + `LICM`), `MASK_RECIPES=1` (Darner #312), paired wave64 lowering capped at ≤120 VGPRs, `INDIRECT_BATCH=4`, dispatch pipeline priority, thin-list ordering, lighting/NaN guards, upstream fixes (#457, #499–#511, #525, #528, Darner #104) |
+| **Diagnostics & Launcher** | Ready out of the box with PortWatch-compliant defaults (4K output, no frame gen, RT off) | All tuned defaults enabled in `foxhound-Kestrel.exe` and `scripts/play-kestrel.ps1`, plus `VICTORY_SLOW_FRAMES` (`host/slow.rs`) and duration-bucketed GPU profiler (`host/prof.rs`) |
 
 Full technical breakdown: **[CHANGELOG_KESTREL.md](CHANGELOG_KESTREL.md)**.
 

@@ -1591,6 +1591,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// (ns), the pages found written, and the calls that waited for the range over 50 microseconds.
 static WATCH_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// [`WATCH_SPLIT`] taken, for the refresh bench.
+#[cfg(test)]
+pub(crate) fn split_taken() -> [u64; 16] {
+    std::array::from_fn(|i| WATCH_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 fn split_add(i: usize, v: u64) {
     WATCH_SPLIT[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2429,8 +2435,8 @@ fn pages_open(
 /// Since the last frame line ([`pages_on`], log only): write faults that
 /// opened one 4 KiB page ([`open_page`]), blocks opened whole by them (past
 /// [`PAGES_MOST`] pages, and the pages that askings told of how many blocks
-/// ([`close_pages`]).
-pub(crate) static GUARD_PAGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// ([`close_pages`]), and of those the pages left open ([`page_keep`]).
+pub(crate) static GUARD_PAGES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Whether [`GUARD_PAGES`] is counted (for the frame line).
 pub(crate) fn guard_pages_on() -> bool {
@@ -2462,14 +2468,20 @@ fn part_runs(mask: u16) -> Vec<(usize, usize)> {
 /// (a first drive: some 2,900 one-page faults and 420 blocks opened whole a
 /// frame at world entry). Read once.
 fn pages_hot_ms() -> u32 {
-    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        if cfg!(test) {
-            return 0;
-        }
-        std::env::var("VICTORY_GUARD_PAGES_HOT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    })
+    #[cfg(test)]
+    {
+        PAGES_HOT_MS_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| std::env::var("VICTORY_GUARD_PAGES_HOT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    }
 }
+
+/// [`pages_hot_ms`] in tests (0: off), for all threads.
+#[cfg(test)]
+static PAGES_HOT_MS_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Until when (milliseconds since [`pages_clock`] began) blocks are hot
 /// ([`pages_hot_ms`]), by a few bits of their number: a block that shares a
@@ -2493,6 +2505,57 @@ fn pages_hot(block: usize) {
 /// Whether `block` is hot ([`pages_hot`]): its fault goes the whole way.
 fn is_hot(block: usize) -> bool {
     pages_hot_ms() != 0 && pages_clock() < PAGES_HOT[block % PAGES_HOT.len()].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_GUARD_PAGES_LEARN=<n>` (0, off, unless set): a block whose last
+/// taking found `n` or more of its pages opened one by one ([`close_pages`])
+/// has its faults for the next [`LEARN_MS`] go the whole way at once.
+///
+/// Below [`pages_most`] nothing else does that: a block the title writes in
+/// three pages every frame cost three faults every frame. In the user's
+/// 51-minute session of 2026-12-04 the takings found 3,357 pages opened alone
+/// in 1,171 blocks a frame (2.9 a block); a write fault and the change of
+/// protection that opens its page cost 2.7 us on the 5900X (5.1 with sixteen
+/// other threads busy), on the title's thread that wrote. Opened whole, the
+/// block's refresh copies the 64 KiB of it, on our threads. Read once.
+fn learn_min() -> u32 {
+    #[cfg(test)]
+    {
+        LEARN_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_GUARD_PAGES_LEARN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    }
+}
+
+/// [`learn_min`] in tests (0: off), for all threads: the faults and the takings are on different ones.
+#[cfg(test)]
+static LEARN_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long a block found written page by page goes the whole way ([`learn_min`]).
+const LEARN_MS: u32 = 1000;
+
+/// Until when (ms of [`pages_clock`]) blocks go the whole way for what their
+/// last taking found ([`learn_min`]), by a few bits of their number (as
+/// [`PAGES_HOT`]).
+static LEARNED: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
+
+/// Whether a taking that found `mask` opened makes its block go the whole
+/// way ([`learn_min`] = `least`): `least` pages or more, opened one by one.
+fn learns(mask: u16, least: u32) -> bool {
+    least != 0 && mask != WHOLE && mask.count_ones() >= least
+}
+
+/// `block` goes the whole way until `now + LEARN_MS`.
+fn learn(block: usize, now: u32) {
+    LEARNED[block % LEARNED.len()].store(now.saturating_add(LEARN_MS).max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `block` goes the whole way at `now` for what it learned ([`learn`]).
+fn learned(block: usize, now: u32) -> bool {
+    now < LEARNED[block % LEARNED.len()].load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Opens for a write fault at `at` the 4 KiB page of the guarded block it lies
@@ -2524,6 +2587,11 @@ fn open_page(at: usize) -> bool {
     // (A hot block, `VICTORY_GUARD_PAGES_HOT_MS`: the whole way, nothing
     // changed here.)
     if is_hot(block) {
+        GUARD_PAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    // (One found written page by page, `VICTORY_GUARD_PAGES_LEARN`: so too.)
+    if learn_min() != 0 && learned(block, pages_clock()) {
         GUARD_PAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
@@ -2599,8 +2667,23 @@ fn close_pages(block: usize, rest: std::time::Duration) -> u16 {
     if at.elapsed() < rest {
         return mask;
     }
+    // Being opened whole by a fault without the guards' lock ([`open_unlocked`]): its pages are
+    // left open, as for a rest, and the settling forgets them ([`settle`], [`forget_pages`]).
+    if page_close_fix() && OPENING.any(block, block + 1) {
+        return mask;
+    }
+    if learns(mask, learn_min()) {
+        learn(block, pages_clock());
+    }
+    // Pages written at two takings in a row stay open for a while ([`page_keep`]); the rest is
+    // guarded again.
+    let keep = page_keep(block, mask, pages_clock());
+    let shut = mask & !keep;
+    if keep != 0 {
+        GUARD_PAGES[4].fetch_add(u64::from(keep.count_ones()), std::sync::atomic::Ordering::Relaxed);
+    }
     let mut done = true;
-    for (first, past) in part_runs(mask) {
+    for (first, past) in part_runs(shut) {
         let (from, len) = (block * BLOCK + first * KERNEL_PAGE, (past - first) * KERNEL_PAGE);
         let mut old = 0;
         // SAFETY: pages of a block we guard; only their protection changes.
@@ -2612,14 +2695,185 @@ fn close_pages(block: usize, rest: std::time::Duration) -> u16 {
         }
         done &= set && matches!(old, PAGE_READONLY | PAGE_READWRITE);
     }
+    // And if that began meanwhile: its change of protection may have come before ours, which would
+    // leave these pages read-only in a block the settling counts open, and the title's next write
+    // to one of them a fault nobody takes. Opened again; the settling forgets them.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if page_close_fix() && OPENING.any(block, block + 1) {
+        for (first, past) in part_runs(shut) {
+            let (from, len) = (block * BLOCK + first * KERNEL_PAGE, (past - first) * KERNEL_PAGE);
+            let mut old = 0;
+            // SAFETY: as above, back to what the fault left.
+            unsafe { VirtualProtect(from as *const _, len, PAGE_READWRITE, &mut old) };
+        }
+        return mask;
+    }
     // Left as they are if one could not be guarded: told again at the next
-    // asking, which tries again.
+    // asking, which tries again. Those kept open stay in the entry, told at
+    // every asking as for a rest (and so never published).
     if done {
-        open.remove(&block);
-        PARTLY.clear(block);
+        if keep == 0 {
+            open.remove(&block);
+            PARTLY.clear(block);
+        } else {
+            open.insert(block, (keep, at));
+        }
     }
     mask
 }
+
+/// How long a 4 KiB page that the title wrote at two takings of its block in a row is left open
+/// (`VICTORY_PAGE_KEEP=<ms>`; 0, off, unless given): told as written at every asking meanwhile,
+/// with no fault and no change of protection. Read once.
+///
+/// What a frame costs in faults is the number of changes of protection, not their size: they go
+/// one at a time in the process (a fault 2.7 us alone, 22 us with eight threads doing the same, on
+/// the 5900X), and in the user's 51-minute session of 2026-12-04 a frame had 3,357 pages opened
+/// one by one. A longer `VICTORY_GUARD_REST` saves them too (`guard_bench`: 32 ms of the writers'
+/// faults a frame to 3-15), but keeps every page opened in the rest open and told, also those
+/// written once; this keeps only those written again.
+fn page_keep_ms() -> u32 {
+    #[cfg(test)]
+    {
+        PAGE_KEEP_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| std::env::var("VICTORY_PAGE_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    }
+}
+
+/// [`page_keep_ms`] in tests (0: off), for all threads.
+#[cfg(test)]
+static PAGE_KEEP_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`rest`] in tests for every thread that has none of its own (us; 0: none).
+#[cfg(test)]
+static REST_ALL_IN_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the refresh bench: `VICTORY_PAGE_KEEP`, `VICTORY_KNOWN_OPEN` and `VICTORY_GUARD_REST` read as
+/// the game reads them (tests otherwise leave them off); `false` puts them back.
+#[cfg(test)]
+pub(crate) fn bench_switches(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let read = |name: &str| if on { std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) } else { 0 };
+    PAGE_KEEP_IN_TEST.store(read("VICTORY_PAGE_KEEP") as u32, Relaxed);
+    KNOWN_OPEN_IN_TEST.store(read("VICTORY_KNOWN_OPEN") == 1, Relaxed);
+    REST_ALL_IN_TEST.store(read("VICTORY_GUARD_REST"), Relaxed);
+}
+
+/// By a few bits of the block's number: the block, the pages its last taking found opened, and
+/// those kept open ([`page_keep`]); and until when (ms of [`pages_clock`]) the first are recent
+/// and the second kept. A block that shares a slot with another loses its notes to it, which only
+/// costs faults.
+static PAGE_KEPT: [std::sync::atomic::AtomicU64; 1 << 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 13];
+static PAGE_KEPT_UNTIL: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
+
+/// Takings of a block while pages of it are kept ([`page_keep`]), by the slots of [`PAGE_KEPT`];
+/// [`TAKEN_TOO_OFTEN`] set: the block is taken too often to keep pages of, until its slot's time
+/// is up.
+static PAGE_KEPT_TAKEN: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
+const TAKEN_TOO_OFTEN: u32 = 1 << 31;
+
+/// How many takings of a block pages of it are kept for, at most, in [`page_keep_ms`]
+/// (`VICTORY_PAGE_KEEP_TAKINGS=<n>`; unless given, one every 8 ms: four in a frame of 33).
+///
+/// A kept page is told at every taking, and the refresh compares it: 0.6 us a 4 KiB page out of
+/// the processor's caches on the 5900X. A fault and the guarding again that keeping it saves cost
+/// some 6 to 40 us, once a frame at most. Asked about sixteen times a frame, the two come out
+/// alike (`guard_bench`, `VICTORY_BENCH_ASKS=16`: 260 MB told a frame against 126); so a block
+/// taken more often than this lets its pages go, and keeps none until its time is up.
+fn page_keep_takings(ms: u32) -> u32 {
+    #[cfg(test)]
+    {
+        let n = PAGE_KEEP_TAKINGS_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+        if n != 0 {
+            return n;
+        }
+    }
+    #[cfg(not(test))]
+    {
+        static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(n) = *N.get_or_init(|| std::env::var("VICTORY_PAGE_KEEP_TAKINGS").ok().and_then(|v| v.trim().parse().ok())) {
+            return n;
+        }
+    }
+    (ms / 8).max(2)
+}
+
+/// [`page_keep_takings`] in tests (0: as unless given).
+#[cfg(test)]
+static PAGE_KEEP_TAKINGS_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Of the pages `mask` of `block` that a taking at `now` found opened, those to leave open
+/// ([`page_keep_ms`]): all of them open now, so in the block's entry and told at every asking.
+/// A page kept goes back to faults when its time is up, and is kept again only if it is then
+/// written at two takings in a row; a block taken more often than [`page_keep_takings`] keeps
+/// none until then. With the block's shard of [`pages_open`] held.
+fn page_keep(block: usize, mask: u16, now: u32) -> u16 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ms = page_keep_ms();
+    if ms == 0 || mask == WHOLE {
+        return 0;
+    }
+    let slot = block % PAGE_KEPT.len();
+    let note = PAGE_KEPT[slot].load(Relaxed);
+    let until = PAGE_KEPT_UNTIL[slot].load(Relaxed);
+    let ours = note >> 32 == block as u64 & 0xffff_ffff && now < until;
+    let (prev, kept) = if ours { ((note >> 16) as u16, note as u16) } else { (0, 0) };
+    let taken = if ours { PAGE_KEPT_TAKEN[slot].load(Relaxed) } else { 0 };
+    let save = |prev: u16, kept: u16, until: u32, taken: u32| {
+        PAGE_KEPT[slot].store((block as u64 & 0xffff_ffff) << 32 | u64::from(prev) << 16 | u64::from(kept), Relaxed);
+        PAGE_KEPT_UNTIL[slot].store(until, Relaxed);
+        PAGE_KEPT_TAKEN[slot].store(taken, Relaxed);
+    };
+    if taken & TAKEN_TOO_OFTEN != 0 {
+        // Taken too often to keep pages of, until the time is up.
+        save(mask, 0, until, taken);
+        return 0;
+    }
+    if kept & mask != 0 {
+        if taken + 1 > page_keep_takings(ms) {
+            // Costlier told so often than its faults: let go.
+            save(mask, 0, until, TAKEN_TOO_OFTEN);
+            return 0;
+        }
+        // Kept, and its time not up.
+        save(mask, kept & mask, until, taken + 1);
+        return kept & mask;
+    }
+    // Written at this taking and the one before: kept from now.
+    let hot = prev & mask;
+    save(mask, hot, now.saturating_add(ms), 0);
+    hot
+}
+
+/// Whether [`close_pages`] leaves alone the pages of a block a fault is opening whole without the
+/// guards' lock ([`open_unlocked`]) (`VICTORY_PAGE_CLOSE_FIX=0`: it does not, as before).
+///
+/// Before: a block with a page opened alone by a fault ([`open_page`]) whose next fault went the
+/// whole way without the lock (a hot block, [`is_hot`], or one that shares a slot of
+/// [`PAGES_HOT`] with one; [`learned`]) could have that page guarded again by an asking that held
+/// the lock from before the fault, after the fault opened the block. The settling then counted the
+/// block open, unguarded, with that page read-only, and the title's next write to it was an access
+/// violation no handler took: a crash. Seen in `guard_bench` (2 of 3 full runs with
+/// `VICTORY_GUARD_PAGES_LEARN=2`, 2026-12-04); not seen in play.
+fn page_close_fix() -> bool {
+    #[cfg(test)]
+    {
+        !PAGE_CLOSE_OLD_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_CLOSE_FIX").is_none_or(|v| v != "0"))
+    }
+}
+
+/// [`page_close_fix`] off in tests, for all threads.
+#[cfg(test)]
+static PAGE_CLOSE_OLD_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `block` is opened whole, or is no more what it was: what faults noted of
 /// its pages ([`open_page`]) is let go; it is told whole at the next asking.
@@ -3158,7 +3412,8 @@ fn open_one_view() -> bool {
 fn rest() -> std::time::Duration {
     #[cfg(test)]
     {
-        REST_IN_TEST.get()
+        let rest = REST_IN_TEST.get();
+        if rest.is_zero() { std::time::Duration::from_micros(REST_ALL_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)) } else { rest }
     }
     #[cfg(not(test))]
     {
@@ -3706,7 +3961,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
+        && (PROTECTED.any(first, first + 1) || (known_open() && KNOWN_VIEW.any(first, first + 1)) || {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
@@ -3939,6 +4194,41 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     }
 }
 
+/// Blocks guarded as view memory since they were last mapped, unmapped or freed
+/// ([`known_open`]).
+static KNOWN_VIEW: Bits = Bits::new();
+
+/// Notes blocks `[from, to)` guarded as view memory ([`KNOWN_VIEW`]).
+fn known_view(from: usize, to: usize) {
+    if known_open() {
+        (from..to).for_each(|block| KNOWN_VIEW.set(block));
+    }
+}
+
+/// Whether a range whose first block was guarded as view memory, and has not been mapped,
+/// unmapped or freed since, is taken for view memory with no question to Windows
+/// (`VICTORY_KNOWN_OPEN=1`; off: asked, as before, once a fault has opened it).
+///
+/// [`guard_parts`] knew a view by its first block being guarded, or noted absent: a block a fault
+/// had opened was neither, and [`is_view`] asked Windows, whose answer walks the page tables to the
+/// end of the run of pages alike. Where many blocks side by side were open that was some 100 us a
+/// question (`guard_bench` with `VICTORY_GUARD_PAGES` off: 1,439 questions a frame, 145 ms, all
+/// threads); with pages opened alone the runs are short, 6 us (603 a frame, 3.8 ms).
+fn known_open() -> bool {
+    #[cfg(test)]
+    {
+        KNOWN_OPEN_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        crate::asked_for!("VICTORY_KNOWN_OPEN")
+    }
+}
+
+/// [`known_open`] in tests, for all threads.
+#[cfg(test)]
+static KNOWN_OPEN_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -3952,6 +4242,27 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
 /// copied a frame for them, 255 copies a frame reading around holes).
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
 fn is_view(start: usize, end: usize) -> bool {
+    #[cfg(test)]
+    let _timed = IsViewTimed(std::time::Instant::now());
+    is_view_asked(start, end)
+}
+
+/// [`is_view`]'s calls and nanoseconds, in tests (`guard_bench`).
+#[cfg(test)]
+static IS_VIEW_IN_TEST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+struct IsViewTimed(std::time::Instant);
+
+#[cfg(test)]
+impl Drop for IsViewTimed {
+    fn drop(&mut self) {
+        IS_VIEW_IN_TEST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IS_VIEW_IN_TEST[1].fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn is_view_asked(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -4085,6 +4396,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if soft_block(block) {
         PROTECTED.set(block);
         g.protected.insert(block);
+        known_view(block, block + 1);
         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -4108,6 +4420,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
             return false;
         }
         g.protected.insert(block);
+        known_view(block, block + 1);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         return true;
@@ -4168,6 +4481,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
+        known_view(from, to);
         g.clean.insert_all(from..to);
     };
     // Ahead of the protection (`PROTECTED`).
@@ -4981,6 +5295,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (No view is freed so, but a block once guarded as one is a view no more if it was: known
+    // again by asking, `VICTORY_KNOWN_OPEN`.)
+    if known_open() && at != 0 {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        KNOWN_VIEW.clear_all(at / BLOCK, at.saturating_add(n).div_ceil(BLOCK));
+    }
     // (With no length, the allocation's span while write-combined parts are
     // noted: the parts of a split reservation lie in it, `VICTORY_WC_SUBRANGE_NO_BACK`.)
     let wc_len = if len == 0 && at != 0 && crate::shadow::has_write_combined() {
@@ -5161,6 +5481,7 @@ fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
     BESIDE.clear_all(range.start, range.end);
+    KNOWN_VIEW.clear_all(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -6598,6 +6919,140 @@ mod tests {
         drop_views(section, &[view], BLOCK);
     }
 
+    /// A page opened alone, then the block opened whole by a fault without the guards' lock while an
+    /// asking holds it and takes the block's pages: the page stays writable, and after the settling
+    /// the block is told whole and a write to the page is taken (before `VICTORY_PAGE_CLOSE_FIX`, the
+    /// page was guarded again in a block counted open: a crash at the next write).
+    #[test]
+    fn a_page_of_a_block_being_opened_whole_is_not_guarded_again() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        for old in [true, false] {
+            PAGE_CLOSE_OLD_IN_TEST.store(old, std::sync::atomic::Ordering::Relaxed);
+            PAGES_IN_TEST.set(true);
+            UNLOCKED_IN_TEST.set(true);
+            let (section, view) = one_view_guarded(BLOCK);
+            let block = view / BLOCK;
+            let at = |page: usize| view + page * KERNEL_PAGE;
+            // SAFETY (all): pages of our view, opened by the handler.
+            unsafe { ((at(7) + 16) as *mut u64).write_volatile(1) };
+            assert!(writable(at(7)) && !writable(at(8)) && PARTLY.any(block, block + 1));
+            {
+                // The asking holds the lock; the fault opens the block meanwhile.
+                let _g = guards();
+                assert!(open_unlocked(block));
+                close_pages(block, std::time::Duration::ZERO);
+                if old {
+                    assert!(!writable(at(7)), "the old way: guarded again in a block being opened");
+                    // Put right by hand, so the test can go on.
+                    let mut was = 0;
+                    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at(7) as *const _, KERNEL_PAGE, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut was) };
+                } else {
+                    assert!(writable(at(7)), "left open");
+                }
+            }
+            assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, WHOLE)]), "told whole");
+            unsafe { ((at(7) + 16) as *mut u64).write_volatile(2) };
+            assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 7)]), "written again: told, by the page");
+            PAGES_IN_TEST.set(false);
+            UNLOCKED_IN_TEST.set(false);
+            drop_views(section, &[view], BLOCK);
+        }
+        PAGE_CLOSE_OLD_IN_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `VICTORY_KNOWN_OPEN`: a block guarded as a view and opened by a fault is taken for a view at
+    /// the next asking with no question to Windows; once unmapped and mapped again, it is asked
+    /// about again.
+    #[test]
+    fn an_opened_view_is_known_without_asking() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        let asked = || IS_VIEW_IN_TEST[0].load(std::sync::atomic::Ordering::Relaxed);
+        for known in [false, true] {
+            KNOWN_OPEN_IN_TEST.store(known, std::sync::atomic::Ordering::Relaxed);
+            let (section, view) = one_view_guarded(BLOCK);
+            // SAFETY: our view, opened by the handler.
+            unsafe { ((view + 64) as *mut u64).write_volatile(1) };
+            // The fault settled: the block is open, neither guarded nor absent.
+            drop(guards());
+            assert!(!PROTECTED.any(view / BLOCK, view / BLOCK + 1));
+            let before = asked();
+            assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(view / BLOCK, WHOLE)]));
+            assert_eq!(asked() - before, u64::from(!known), "asked Windows: {}", !known);
+            if known {
+                // Unmapped and mapped again (by the runtime's word): asked again.
+                drop(title_memory_changed(view, BLOCK));
+                unsafe { ((view + 64) as *mut u64).write_volatile(2) };
+                drop(guards());
+                let before = asked();
+                assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(view / BLOCK, WHOLE)]));
+                assert_eq!(asked() - before, 1, "not known since the change: asked");
+            }
+            drop_views(section, &[view], BLOCK);
+        }
+        KNOWN_OPEN_IN_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `VICTORY_PAGE_KEEP`: a page written at two takings in a row stays open and is told at every
+    /// asking, with no fault; one written once is guarded again; when its time is up the kept page
+    /// is guarded again too.
+    #[test]
+    fn a_page_written_at_two_takings_in_a_row_stays_open() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        PAGES_IN_TEST.set(true);
+        PAGE_KEEP_IN_TEST.store(60_000, std::sync::atomic::Ordering::Relaxed);
+        let (section, view) = one_view_guarded(BLOCK);
+        let block = view / BLOCK;
+        PAGE_KEPT[block % PAGE_KEPT.len()].store(0, std::sync::atomic::Ordering::Relaxed);
+        let at = |page: usize| view + page * KERNEL_PAGE;
+        // SAFETY (all): pages of our view, opened by the handler.
+        let write = |page: usize, value: u64| unsafe { ((at(page) + 16) as *mut u64).write_volatile(value) };
+        let read = |page: usize| unsafe { ((at(page) + 16) as *const u64).read_volatile() };
+        write(3, 1);
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 3)]));
+        assert!(!writable(at(3)), "written once: guarded again");
+        write(3, 2);
+        write(5, 3);
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 3 | 1 << 5)]));
+        assert!(writable(at(3)), "written at two takings in a row: kept open");
+        assert!(!writable(at(5)), "written once: guarded again");
+        // Told at every asking, written or not; a write to it is no fault.
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 3)]));
+        let opened = PAGES_OPENED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+        write(3, 4);
+        assert_eq!(PAGES_OPENED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed), opened, "no fault");
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 3)]));
+        assert_eq!(read(3), 4);
+        // Its time up: told once more, and guarded again.
+        PAGE_KEPT_UNTIL[block % PAGE_KEPT.len()].store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 3)]));
+        assert!(!writable(at(3)), "guarded again");
+        assert_eq!(guard_parts(view, view + BLOCK), Some(Vec::new()));
+        // Taken more often than it is worth (here three takings): let go, and not kept again
+        // until the time is up.
+        PAGE_KEEP_TAKINGS_IN_TEST.store(3, std::sync::atomic::Ordering::Relaxed);
+        write(7, 1);
+        guard_parts(view, view + BLOCK);
+        write(7, 2);
+        guard_parts(view, view + BLOCK);
+        assert!(writable(at(7)), "kept");
+        for _ in 0..3 {
+            assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 7)]));
+            assert!(writable(at(7)), "kept for three takings");
+        }
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 7)]));
+        assert!(!writable(at(7)), "taken too often: guarded again");
+        write(7, 3);
+        guard_parts(view, view + BLOCK);
+        write(7, 4);
+        assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(block, 1 << 7)]));
+        assert!(!writable(at(7)), "not kept again while its time runs");
+        assert_eq!(read(7), 4);
+        PAGE_KEEP_TAKINGS_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        PAGE_KEEP_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        PAGES_IN_TEST.set(false);
+        drop_views(section, &[view], BLOCK);
+    }
+
     /// Of a page shown at two addresses, guarded together: a write through
     /// one opens the block the whole way, and is told at the other. (Port of
     /// VIctory-SandBar e85017cf's test.)
@@ -7729,6 +8184,31 @@ mod many_askers_tests {
         writes_to_views_are_not_lost_with::<1>(0, HALF, true, true);
     }
 
+    /// The same, with pages written at two takings in a row kept open (`VICTORY_PAGE_KEEP`).
+    #[test]
+    fn no_write_is_lost_when_pages_are_kept_open() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        const ALL: u32 = u32::MAX;
+        const HALF: u32 = 0x5555_5555;
+        super::PAGE_KEEP_IN_TEST.store(60_000, std::sync::atomic::Ordering::Relaxed);
+        writes_to_views_are_not_lost_with::<1>(0, 0, false, true);
+        writes_to_views_are_not_lost_with::<1>(0, ALL, false, true);
+        writes_to_views_are_not_lost_with::<1>(50, HALF, false, true);
+        writes_to_views_are_not_lost_with::<3>(0, HALF, false, true);
+        writes_to_views_are_not_lost_with::<1>(0, HALF, true, true);
+        super::PAGE_KEEP_IN_TEST.store(5, std::sync::atomic::Ordering::Relaxed);
+        writes_to_views_are_not_lost_with::<1>(0, ALL, false, true);
+        writes_to_views_are_not_lost_with::<3>(50, ALL, false, true);
+        // And with opened views known without asking (`VICTORY_KNOWN_OPEN`).
+        super::KNOWN_OPEN_IN_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        writes_to_views_are_not_lost_with::<1>(0, HALF, false, true);
+        writes_to_views_are_not_lost_with::<3>(0, ALL, true, true);
+        super::PAGE_KEEP_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        writes_to_views_are_not_lost_with::<3>(50, HALF, false, false);
+        super::KNOWN_OPEN_IN_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::PAGE_KEEP_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// [`writes_to_views_are_not_lost`], and with `batched` half the askings after a write are
     /// preceded by a batch of guards ([`super::guard_ahead`]) of the range asked about and another.
     /// `pages`: the faults open the page written alone, and the threads write any page of a block
@@ -8396,5 +8876,29 @@ mod mirror_tests {
             (j.ahead, j.ahead_asked, j.kept) = was;
         }
         assert!(with_ahead(|v| !v.contains(base + 2, base + 9)));
+    }
+}
+
+#[cfg(test)]
+mod guard_bench;
+
+#[cfg(test)]
+mod learn_tests {
+    /// A taking that found two or more pages opened one by one makes the block go the whole way
+    /// for a second; one page, a block opened whole, or the switch off do not.
+    #[test]
+    fn a_block_written_page_by_page_goes_the_whole_way_for_a_second() {
+        assert!(super::learns(0b101, 2));
+        assert!(!super::learns(0b100, 2));
+        assert!(!super::learns(super::WHOLE, 2));
+        assert!(!super::learns(0b111, 0));
+        assert!(!super::learns(0b011, 3));
+        let block = 0x7_1234;
+        assert!(!super::learned(block, 5_000));
+        super::learn(block, 5_000);
+        assert!(super::learned(block, 5_000));
+        assert!(super::learned(block, 5_999));
+        assert!(!super::learned(block, 6_000));
+        assert!(!super::learned(block + 1, 5_500));
     }
 }

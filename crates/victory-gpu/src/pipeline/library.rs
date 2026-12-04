@@ -691,17 +691,66 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     hash.finalize().to_hex()[..32].to_owned()
 }
 
+/// Pipelines made or loaded through [`pipeline`] that took [`NAMED_MS`] or more, and the
+/// milliseconds they took together; the longest, in ms.
+static LONG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A pipeline that takes this long to make or load is named in the log.
+const NAMED_MS: u64 = 250;
+
+/// Whether `ms` is long enough for a pipeline to be named, and notes it if so.
+fn note_long(ms: u64) -> bool {
+    if ms < NAMED_MS {
+        return false;
+    }
+    LONG[0].fetch_add(1, Ordering::Relaxed);
+    LONG[1].fetch_add(ms, Ordering::Relaxed);
+    LONG[2].fetch_max(ms, Ordering::Relaxed);
+    true
+}
+
+/// Slow pipelines since the start: how many, ms in all, the longest ms.
+pub(crate) fn long_pipelines() -> [u64; 3] {
+    LONG.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored.
+/// there with the same description, else made by `create` and stored. One
+/// that takes [`NAMED_MS`] or more is named in the log with the thread that
+/// waited for it: a title thread that waits for a pipeline stands still.
 pub(crate) fn pipeline(
     name: &str,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // The driver reads its cache files for this (`crate::driver_cache`).
+    crate::driver_cache::pipeline_touched();
+    let began = std::time::Instant::now();
+    let (out, made) = pipeline_timed(name, load, create);
+    crate::driver_cache::pipeline_touched();
+    let ms = began.elapsed().as_millis() as u64;
+    if note_long(ms) {
+        let thread = std::thread::current();
+        tracing::info!(
+            target: "victory_gpu::pipeline",
+            "a pipeline took {ms} ms to {} on thread {} ({}): {name}; slow pipelines since the start: {:?} (count, ms, longest)",
+            if made { "make" } else { "load" },
+            thread.name().unwrap_or("unnamed"),
+            if out.is_ok() { "done" } else { "failed" },
+            long_pipelines()
+        );
+    }
+    out
+}
+
+fn pipeline_timed(
+    name: &str,
+    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> (windows::core::Result<ID3D12PipelineState>, bool) {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return (create(), true);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -732,14 +781,17 @@ pub(crate) fn pipeline(
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
-            return Ok(pso);
+            return (Ok(pso), false);
         }
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        match create() {
+            Ok(pso) => pso,
+            Err(e) => return (Err(e), true),
+        }
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -758,7 +810,7 @@ pub(crate) fn pipeline(
         library.added.fetch_add(1, Ordering::Relaxed);
         library.entries.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+    (Ok(pso), true)
 }
 
 /// As [`save`], from a worker while more pipelines are still queued.
@@ -1197,6 +1249,17 @@ pub(crate) fn note_used(key: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// Only pipelines of a quarter second or more are counted as slow, with their time and the longest.
+    #[test]
+    fn slow_pipelines_are_counted_from_a_quarter_second() {
+        let before = super::long_pipelines();
+        assert!(!super::note_long(249));
+        assert!(super::note_long(250));
+        assert!(super::note_long(8295));
+        let after = super::long_pipelines();
+        assert!(after[0] >= before[0] + 2 && after[1] >= before[1] + 8545 && after[2] >= 8295);
+    }
+
     use super::*;
 
     /// An early list of an earlier build (keys alone) counts as run 0; a key

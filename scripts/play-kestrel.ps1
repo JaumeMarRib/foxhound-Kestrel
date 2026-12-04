@@ -25,9 +25,9 @@ param(
     # ultrawide (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by the program;
     # 4k: the stock Series X output (3840x2160).
     # (0.8.3's 1200 is gone: no profile patches the output to 1920x1200.)
-    [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '1440',
+    [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '4k',
     # DLSS Super Resolution in place of the program's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'balanced',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the program asks (it asks 1/30); the frame time is the layer's limit.
@@ -51,7 +51,7 @@ $settings = @{
     # layer's own default again (0.8.3 set 24 here and in the launcher without an A/B)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_LEVELS_ON_DEMAND = '0'
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
+    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_POOL_SMALL_APART = '1'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # The card's texture blocks mostly free are emptied and their textures made again elsewhere (foxhound PR 556, mandy);
     # host view slots made from a record the title let go are made null so the card's memory comes back (VRAM at 4K)
@@ -126,6 +126,10 @@ $settings = @{
     VICTORY_ASK_NEAR = '1'; VICTORY_CARD_STEPS_ASIDE = '1'
     VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_CARD_ALL = '1'
     VICTORY_JOURNAL_MIRROR = '1'; VICTORY_DUAL_CCD = '1'
+    # v0.8.3.7 pack: window room, sliced texture sweeps, driver cache working-set eviction, late fence,
+    # and verified DXIL shader passes (MASKED + LICM + mask recipes).
+    VICTORY_WINDOW_ROOM = '1'; VICTORY_TEXTURE_SWEEP_STEPS = '1'; VICTORY_CACHE_FILES = '1'
+    VICTORY_LATE_FENCE = '1'; VICTORY_SHADER_OPT = '447'; VICTORY_MASK_RECIPES = '1'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }

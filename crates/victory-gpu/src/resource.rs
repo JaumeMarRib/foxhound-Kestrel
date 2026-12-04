@@ -3258,6 +3258,10 @@ pub(crate) fn let_go_idle() {
         ),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    if steps_on() {
+        start_pass(idle_ms, most, memory);
+        return;
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3303,79 +3307,12 @@ pub(crate) fn let_go_idle() {
         if part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        // A placed texture whose title memory is gone (its first page, where
-        // the smallest levels lie, is not committed any more) is not drawn
-        // again as it is: its copy goes after `VICTORY_TEXTURES_GONE_MS`, not
-        // the minutes an idle one is kept while the card has room.
-        let stale = gone_ms.is_some_and(|gone_ms| {
-            idle_ms > gone_ms
-                && stale_checks < STALE_CHECKS
-                && r.host.placed.load(Relaxed)
-                && crate::host::long_ago(used, gone_ms, IDLE_FRAMES)
-                && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                && {
-                    stale_checks += 1;
-                    !crate::texture::committed(r.data().cast_const(), 1)
-                }
-        });
-        let idle_here = if stale { gone_ms.unwrap_or(idle_ms) } else { idle_ms };
-        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
-            continue;
-        }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                (!local_only || !in_pc_heap(&host.texture))
-                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                // Not used since: the looks pass it by (`used == 0`) until
-                // a use makes its copy again. Kept, it stayed idle and every
-                // look over the line sorted and locked it, finding nothing
-                // to let go: a look cost 3 ms after a minute and 14 ms after
-                // 30 (issue #12). The next use stamps it under this lock.
-                r.host.used.store(0, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
-            if stale {
-                STALE_GONE[0].fetch_add(1, Relaxed);
-                STALE_GONE[1].fetch_add(host.bytes, Relaxed);
-                let n = STALE_GONE[0].load(Relaxed);
-                if n.is_power_of_two() {
-                    tracing::info!(
-                        so_far = n,
-                        mb = STALE_GONE[1].load(Relaxed) >> 20,
-                        "placed textures let go because their title memory went (VICTORY_TEXTURES_GONE_MS)"
-                    );
-                }
-            }
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+        if let Some(gone) = let_go_one(at, idle_ms, gone_ms, local_only, &mut stale_checks) {
             went += 1;
-            bytes += host.bytes;
+            bytes += gone;
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
         }
     }
     back_to_card(&all, memory);
@@ -3392,6 +3329,330 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Whether the sweep of textures ([`let_go_idle`]) is done a slice at a time
+/// (`VICTORY_TEXTURE_SWEEP_STEPS=1`; off by default): what it lets go and by
+/// which rules is the same, but its walk over the table is cut into slices of
+/// about [`STEP_US`], one at each moment the sweep may run ([`sweep_step`]),
+/// and the table's lock is let go between them.
+///
+/// With the card at its budget the sweep looked at every texture each second,
+/// sorted the idle ones by age and went through them with the table's lock
+/// held: in a session of 51 minutes on a 12 GB card (2026-12-04) half of the
+/// once-a-second sweeps held the submitting thread 4 ms or more, a median of
+/// 24 ms (p90 34, the longest 59), 23 of them in this walk.
+#[cfg(windows)]
+fn steps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP_STEPS").is_some_and(|v| v == "1"))
+}
+
+/// A slice of a walk over the keys of `table` from `cursor` on, in order: `look` is given each key
+/// until `stop` says the slice is over (asked before a key is looked at, with the number looked at
+/// in this slice) or `look` says the walk is over. Where the next slice begins, if the walk is not
+/// over: the key it stopped before, or the one after the last it looked at.
+fn walk_slice(
+    table: &std::collections::BTreeSet<usize>,
+    cursor: usize,
+    mut stop: impl FnMut(usize) -> bool,
+    mut look: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    for (n, &at) in table.range(cursor..).enumerate() {
+        if stop(n) {
+            return Some(at);
+        }
+        if !look(at) {
+            return at.checked_add(1);
+        }
+    }
+    None
+}
+
+/// What a slice of the sweep may take, in microseconds ([`steps_on`]).
+#[cfg(windows)]
+const STEP_US: u64 = 2_000;
+/// Textures looked at between looks at the clock.
+#[cfg(windows)]
+const STEP_EVERY: usize = 256;
+
+/// A sweep of textures done a slice at a time ([`steps_on`]).
+#[cfg(windows)]
+struct Pass {
+    idle_ms: u64,
+    most: u64,
+    memory: Option<[u64; 4]>,
+    /// With a limit: the walk that finds the idle ones, then the walk over them, oldest first.
+    /// Without: one walk over the table.
+    finding: bool,
+    /// The next texture of the table to look at.
+    cursor: usize,
+    /// With a limit: the idle ones found, and the next of them to look at.
+    by_age: Vec<(u64, usize)>,
+    next: usize,
+    /// Without a limit: what is left of the part of the table this sweep looks at, and whether it
+    /// looks at a part ([`FROM`]) or at all of it.
+    left: usize,
+    partial: bool,
+    looked: usize,
+    stale_checks: usize,
+    went: u64,
+    bytes: u64,
+    first: Option<usize>,
+    spent_us: u64,
+    slices: u64,
+    longest_us: u64,
+}
+
+#[cfg(windows)]
+static PASS: std::sync::Mutex<Option<Pass>> = std::sync::Mutex::new(None);
+
+/// Begins a sweep done a slice at a time, unless one is still under way (it goes on).
+#[cfg(windows)]
+fn start_pass(idle_ms: u64, most: u64, memory: Option<[u64; 4]>) {
+    let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
+    if pass.is_some() {
+        return;
+    }
+    // As the walk in one go: without a limit, while textures are kept for
+    // minutes, a part of the table at each sweep, the next one at the next.
+    const PART: usize = 8192;
+    let limited = most != u64::MAX;
+    let whole = idle_ms < 60_000;
+    let cursor = if limited || whole { 0 } else { FROM.load(std::sync::atomic::Ordering::Relaxed) };
+    *pass = Some(Pass {
+        idle_ms,
+        most,
+        memory,
+        finding: limited,
+        cursor,
+        by_age: Vec::new(),
+        next: 0,
+        left: if limited || whole { usize::MAX } else { PART },
+        partial: !limited && !whole,
+        looked: 0,
+        stale_checks: 0,
+        went: 0,
+        bytes: 0,
+        first: None,
+        spent_us: 0,
+        slices: 0,
+        longest_us: 0,
+    });
+}
+
+/// Where the next part of the table begins, for the sweeps in slices without a limit that look at
+/// a part of it ([`start_pass`]).
+#[cfg(windows)]
+static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A slice of the sweep under way, if any ([`steps_on`]): called where the
+/// sweep may run (nothing in the air), by the thread that submits.
+#[cfg(windows)]
+pub(crate) fn sweep_step() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !steps_on() {
+        return;
+    }
+    let mut guard = PASS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pass) = guard.as_mut() else {
+        return;
+    };
+    let began = std::time::Instant::now();
+    let over = |n: usize| n.is_multiple_of(STEP_EVERY) && began.elapsed().as_micros() as u64 >= STEP_US;
+    let gone_ms = textures_gone_ms();
+    let local_only = pass.most != u64::MAX;
+    let mut done = false;
+    {
+        let all = textures();
+        let mut n = 0usize;
+        if pass.finding {
+            // The walk that finds the idle ones (as `let_go_idle` does in one go).
+            const IDLE_FRAMES: u64 = 4;
+            let (idle_ms, by_age) = (pass.idle_ms, &mut pass.by_age);
+            let next = walk_slice(&all, pass.cursor, |n| over(n + 1), |at| {
+                // SAFETY: in the table, held here: not freed meanwhile.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+                true
+            });
+            let finished = next.is_none();
+            if let Some(next) = next {
+                pass.cursor = next;
+            }
+            if finished {
+                pass.by_age.sort_unstable();
+                pass.finding = false;
+            }
+        } else if local_only {
+            // Over the idle ones found, oldest first. The table's lock was let go
+            // since they were found: one freed since is not in it any more (and
+            // one made since at the same address is looked at by its own stamps).
+            while pass.next < pass.by_age.len() && pass.bytes < pass.most {
+                n += 1;
+                if over(n) {
+                    break;
+                }
+                let at = pass.by_age[pass.next].1;
+                pass.next += 1;
+                if !all.contains(&at) {
+                    continue;
+                }
+                pass.looked += 1;
+                if let Some(gone) = let_go_one(at, pass.idle_ms, gone_ms, local_only, &mut pass.stale_checks) {
+                    pass.went += 1;
+                    pass.bytes += gone;
+                    pass.first.get_or_insert(at);
+                }
+            }
+            done = pass.next >= pass.by_age.len() || pass.bytes >= pass.most;
+        } else {
+            // One walk over (a part of) the table.
+            let next = walk_slice(&all, pass.cursor, |n| over(n + 1), |at| {
+                pass.left -= 1;
+                pass.looked += 1;
+                if let Some(gone) = let_go_one(at, pass.idle_ms, gone_ms, local_only, &mut pass.stale_checks) {
+                    pass.went += 1;
+                    pass.bytes += gone;
+                    pass.first.get_or_insert(at);
+                }
+                pass.left > 0
+            });
+            if let Some(next) = next {
+                pass.cursor = next;
+            }
+            done = next.is_none() || pass.left == 0;
+            if done && pass.partial {
+                // A part of the table: the next sweep begins after it, or at the start once it ended.
+                FROM.store(if pass.left == 0 { pass.cursor } else { 0 }, Relaxed);
+            }
+        }
+        if done {
+            back_to_card(&all, pass.memory);
+            let_go_pc_idle(&all);
+        }
+    }
+    let slice_us = began.elapsed().as_micros() as u64;
+    pass.spent_us += slice_us;
+    pass.slices += 1;
+    pass.longest_us = pass.longest_us.max(slice_us);
+    if !done {
+        return;
+    }
+    let pass = guard.take().expect("a pass under way");
+    SWEPT_US[0].fetch_add(1, Relaxed);
+    SWEPT_US[1].fetch_add(pass.spent_us, Relaxed);
+    SWEPT_US[2].fetch_max(pass.spent_us, Relaxed);
+    STEPPED[0].fetch_add(pass.slices, Relaxed);
+    STEPPED[1].fetch_max(pass.longest_us, Relaxed);
+    if pass.spent_us >= 4000 {
+        tracing::info!(
+            "the textures' sweep in slices (VICTORY_TEXTURE_SWEEP_STEPS): {} us in {} slices, the longest {} us; {} looked at, {} let go ({} MB)",
+            pass.spent_us,
+            pass.slices,
+            pass.longest_us,
+            pass.looked,
+            pass.went,
+            pass.bytes >> 20
+        );
+    }
+    if pass.went > 0 {
+        let (went, bytes, first) = (pass.went, pass.bytes, pass.first.unwrap_or(0));
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} host copies of textures the title fills let go ({} KiB) in slices, each held by its title texture \
+                 alone (no list, no slot); the first: title texture {first:#x}",
+                bytes >> 10
+            )
+        });
+    }
+}
+
+/// Since the start, with [`steps_on`]: the slices sweeps took, and the longest slice (µs).
+#[cfg(windows)]
+pub(crate) static STEPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// One texture of the sweep ([`let_go_idle`]): its host copy is let go if the sweep's rules say so,
+/// and its bytes are given. `at` must be in the table, which the caller holds.
+#[cfg(windows)]
+fn let_go_one(at: usize, idle_ms: u64, gone_ms: Option<u64>, local_only: bool, stale_checks: &mut usize) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    // SAFETY: a texture leaves the table before it is freed, under the
+    // lock held here (`Drop for Resource`).
+    let r = unsafe { &*(at as *const Resource) };
+    // (Without its lock first: most were used lately or have none.)
+    let used = r.host.used.load(Relaxed);
+    if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+        return None;
+    }
+    // A placed texture whose title memory is gone (its first page, where
+    // the smallest levels lie, is not committed any more) is not drawn
+    // again as it is: its copy goes after `VICTORY_TEXTURES_GONE_MS`, not
+    // the minutes an idle one is kept while the card has room.
+    let stale = gone_ms.is_some_and(|gone_ms| {
+        idle_ms > gone_ms
+            && *stale_checks < STALE_CHECKS
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, gone_ms, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && {
+                *stale_checks += 1;
+                !crate::texture::committed(r.data().cast_const(), 1)
+            }
+    });
+    let idle_here = if stale { gone_ms.unwrap_or(idle_ms) } else { idle_ms };
+    if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
+        return None;
+    }
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            (!local_only || !in_pc_heap(&host.texture))
+                && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            // Not used since: the looks pass it by (`used == 0`) until
+            // a use makes its copy again. Kept, it stayed idle and every
+            // look over the line sorted and locked it, finding nothing
+            // to let go: a look cost 3 ms after a minute and 14 ms after
+            // 30 (issue #12). The next use stamps it under this lock.
+            r.host.used.store(0, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    if let Some((host, _)) = gone {
+        if stale {
+            STALE_GONE[0].fetch_add(1, Relaxed);
+            STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+            let n = STALE_GONE[0].load(Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(
+                    so_far = n,
+                    mb = STALE_GONE[1].load(Relaxed) >> 20,
+                    "placed textures let go because their title memory went (VICTORY_TEXTURES_GONE_MS)"
+                );
+            }
+        }
+        r.host.gone.store(true, Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        let bytes = host.bytes;
+        crate::host::retire(host);
+        return Some(bytes);
+    }
+    None
 }
 
 /// Host copies made in the PC's memory while the card had no room
@@ -6925,6 +7186,40 @@ float4 lit() : SV_Target { return 1.0; }
     /// With `VICTORY_ROOM_REAL` on, `let_go_idle` still evicts when real VRAM
     /// reaches or exceeds `budget - REAL_MARGIN`, even when fragmented free
     /// space inside texture blocks makes credited usage look below `line`.
+    /// The sweep in slices (`VICTORY_TEXTURE_SWEEP_STEPS`): a walk cut into many slices looks at
+    /// every key once, in order, also when keys come and go between slices.
+    #[test]
+    fn a_walk_in_slices_looks_at_every_texture_once() {
+        let mut table: std::collections::BTreeSet<usize> = (0..1000).map(|i| 0x1000 + i * 64).collect();
+        let (mut seen, mut cursor, mut slices) = (Vec::new(), 0usize, 0);
+        loop {
+            slices += 1;
+            // A slice of 37 keys at most.
+            match walk_slice(&table, cursor, |n| n == 37, |at| {
+                seen.push(at);
+                true
+            }) {
+                Some(next) => cursor = next,
+                None => break,
+            }
+            // Between slices one key behind the cursor goes and one ahead of it comes.
+            table.remove(&(cursor - 64));
+            table.insert(cursor + 7);
+        }
+        assert!(slices > 20, "{slices}");
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), seen.len(), "a key looked at twice");
+        assert_eq!(seen, sorted, "out of order");
+        // Every key that stayed in the table was looked at.
+        assert!(table.iter().all(|k| seen.contains(k)), "a key missed");
+        // A walk that `look` ends stops after the key it ended on.
+        let small: std::collections::BTreeSet<usize> = [8, 16, 24].into();
+        assert_eq!(walk_slice(&small, 0, |_| false, |at| at != 16), Some(17));
+        assert_eq!(walk_slice(&small, 17, |_| false, |_| true), None);
+    }
+
     #[test]
     fn sweep_budget_evicts_when_real_vram_exceeds_budget_despite_fragmented_blocks() {
         const MIB: u64 = 1 << 20;

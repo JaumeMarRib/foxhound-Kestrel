@@ -80,6 +80,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod driver_cache;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -90,6 +92,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod keep;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

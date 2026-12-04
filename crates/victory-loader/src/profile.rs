@@ -8,7 +8,12 @@
 //! The file: `thread <id> <start> <cpu ms> <samples> <name>`, then
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
-//! frame at that moment.
+//! frame at that moment. A frame is named by its function: ours and the
+//! system's by their symbols (`dbghelp`), the title's as `title+<rva>` of the
+//! function's start (its unwind data), anything else as `module+rva`.
+//!
+//! Not only in the diagnostics build: the published build is the one whose
+//! time matters, and this costs nothing unless `VICTORY_PROFILE` asks.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -21,6 +26,18 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::locate;
 use crate::stacks::{frames_of, name_of, other_threads, start_of};
+
+/// The title image, `[base, base + size)`, for naming its frames.
+static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+/// Tells the profile where the title's image is, so that its frames are
+/// named `title+<rva>` (the loader maps it itself: Windows does not list it
+/// as a module).
+pub fn profile_title(base: usize, size: usize) {
+    let _ = TITLE.set((base, size));
+    // And names its threads by where they start (`crate::naming`).
+    crate::naming::start((base, size));
+}
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -152,6 +169,7 @@ fn write(
     for (phase, n) in phases {
         writeln!(out, "phase {phase} {n}")?;
     }
+    let mut namer = Namer::new(TITLE.get().copied());
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
@@ -163,7 +181,7 @@ fn write(
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
         for f in frames {
-            let name = names.entry(*f).or_insert_with(|| locate(*f as usize));
+            let name = names.entry(*f).or_insert_with(|| namer.name(*f));
             write!(out, "{name};")?;
         }
         writeln!(out)?;
@@ -171,9 +189,274 @@ fn write(
     out.flush()
 }
 
+/// Names code addresses by the function they are in (see the module).
+struct Namer {
+    title: Option<(usize, usize)>,
+    /// Whether `dbghelp` took the process; it is not used otherwise.
+    symbols: bool,
+    by_function: HashMap<u64, String>,
+}
+
+impl Namer {
+    fn new(title: Option<(usize, usize)>) -> Namer {
+        // Set up once a process: a second `SymInitializeW` fails while the
+        // first holds (several profiles one after another).
+        static SYMBOLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let symbols = *SYMBOLS.get_or_init(|| {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME, SymInitializeW, SymSetOptions,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // Our images name their symbol file without a folder (rustc links
+            // with `/PDBALTPATH:%_PDB%`): it is looked for beside the executable.
+            let beside: Vec<u16> = std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.as_os_str().to_owned()))
+                .map(|dir| {
+                    std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
+                        .chain([0])
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0]);
+            // SAFETY: dbghelp's own setup for this process, from this one thread
+            // (nothing else of ours calls dbghelp); it reads the modules' symbol
+            // files lazily. `beside` is NUL-terminated.
+            unsafe {
+                SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+                SymInitializeW(GetCurrentProcess(), beside.as_ptr(), 1) != 0
+            }
+        });
+        Namer {
+            title,
+            symbols,
+            by_function: HashMap::new(),
+        }
+    }
+
+    fn name(&mut self, address: u64) -> String {
+        let function = function_of(address);
+        if let Some(name) = self.by_function.get(&function) {
+            return name.clone();
+        }
+        let name = self.name_function(function);
+        self.by_function.insert(function, name.clone());
+        name
+    }
+
+    fn name_function(&self, function: u64) -> String {
+        if let Some((base, size)) = self.title
+            && (base..base + size).contains(&(function as usize))
+        {
+            return format!("title+{:#x}", function as usize - base);
+        }
+        let place = locate(function as usize);
+        let module = place.split_once('+').map_or("?", |(m, _)| m);
+        match self.symbol(function) {
+            Some((name, 0)) => clean(&format!("{module}!{name}")),
+            Some((name, off)) => clean(&format!("{module}!{name}+{off:#x}")),
+            None => place,
+        }
+    }
+
+    /// The symbol at or before `address`, and how far past it.
+    fn symbol(&self, address: u64) -> Option<(String, u64)> {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SYMBOL_INFOW, SymFromAddrW};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !self.symbols {
+            return None;
+        }
+        const MAX: usize = 512;
+        #[repr(C)]
+        struct Info {
+            info: SYMBOL_INFOW,
+            rest: [u16; MAX],
+        }
+        // SAFETY: zeroed is a valid SYMBOL_INFOW with room after it.
+        let mut info: Info = unsafe { std::mem::zeroed() };
+        info.info.SizeOfStruct = size_of::<SYMBOL_INFOW>() as u32;
+        info.info.MaxNameLen = MAX as u32;
+        let mut displacement = 0u64;
+        // SAFETY: the structure is sized as told; dbghelp was set up.
+        let mut found = unsafe {
+            SymFromAddrW(
+                GetCurrentProcess(),
+                address,
+                &mut displacement,
+                &mut info.info,
+            )
+        } != 0;
+        if !found && load_module_of(address) {
+            // SAFETY: as above.
+            found = unsafe {
+                SymFromAddrW(
+                    GetCurrentProcess(),
+                    address,
+                    &mut displacement,
+                    &mut info.info,
+                )
+            } != 0;
+        }
+        if !found {
+            return None;
+        }
+        let len = (info.info.NameLen as usize).min(MAX);
+        // SAFETY: `Name` begins a buffer of 1 + MAX u16s inside `info`.
+        let name = unsafe { std::slice::from_raw_parts(info.info.Name.as_ptr(), len) };
+        Some((String::from_utf16_lossy(name), displacement))
+    }
+}
+
+/// Tells dbghelp of the module `address` is in (taking the process at its
+/// setup does not always list them all); whether it took it.
+fn load_module_of(address: u64) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::SymLoadModuleExW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: looks up the module holding `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as usize as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return false;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: a loaded module; the buffer's length is passed.
+    let len =
+        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32 - 1) } as usize;
+    if len == 0 {
+        return false;
+    }
+    path[len] = 0;
+    // SAFETY: a NUL-terminated path of a module loaded at `module`; size 0
+    // has dbghelp read it from the image.
+    let base = unsafe {
+        SymLoadModuleExW(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            path.as_ptr(),
+            std::ptr::null(),
+            module as u64,
+            0,
+            std::ptr::null(),
+            0,
+        )
+    };
+    base != 0
+}
+
+/// The start of the function `address` is in, by its image's unwind data
+/// (also the title's, which the loader registers), or `address` itself.
+fn function_of(address: u64) -> u64 {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    let mut image = 0u64;
+    // SAFETY: a lookup in the function tables; nothing is written but `image`.
+    let entry = unsafe { RtlLookupFunctionEntry(address, &mut image, std::ptr::null_mut()) };
+    if entry.is_null() {
+        return address;
+    }
+    // SAFETY: a live entry of a loaded image's table.
+    image + u64::from(unsafe { (*entry).BeginAddress })
+}
+
+/// A name the file's format can hold: frames are split at `;`.
+fn clean(name: &str) -> String {
+    name.replace(';', ",").replace(['\n', '\r'], " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dbghelp is for one thread at a time: its tests take turns.
+    static DBGHELP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[inline(never)]
+    fn a_function_of_ours() -> u64 {
+        std::hint::black_box(a_function_of_ours as fn() -> u64 as usize as u64)
+    }
+
+    #[test]
+    fn our_functions_and_the_titles_are_named_by_function() {
+        let _turn = DBGHELP.lock().unwrap_or_else(|e| e.into_inner());
+        let at = a_function_of_ours() + 3;
+        let mut namer = Namer::new(None);
+        let name = namer.name(at);
+        assert!(
+            name.contains("a_function_of_ours"),
+            "{name} (dbghelp {}, error {})",
+            namer.symbols,
+            std::io::Error::last_os_error()
+        );
+        // Another address of the same function, the same name.
+        assert_eq!(namer.name(function_of(at)), name);
+        // As the title's: the image range wins over the symbols.
+        let start = function_of(at) as usize;
+        let mut namer = Namer::new(Some((start - 0x1000, 0x10_0000)));
+        assert_eq!(namer.name(at), "title+0x1000");
+        assert_eq!(clean("a;b\nc"), "a,b c");
+    }
+
+    #[inline(never)]
+    fn spin_until(stop: &std::sync::atomic::AtomicBool) {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn a_busy_thread_is_found_in_its_function() {
+        let _turn = DBGHELP.lock().unwrap_or_else(|e| e.into_inner());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spinner = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("spinner".into())
+                .spawn(move || spin_until(&stop))
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profile.txt");
+        let start = Instant::now();
+        profile(
+            (
+                Duration::ZERO,
+                Duration::from_millis(400),
+                Duration::from_millis(2),
+                file.to_string_lossy().into_owned(),
+            ),
+            start,
+            || 7,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spinner.join().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let id = text
+            .lines()
+            .find(|l| l.starts_with("thread ") && l.ends_with(" spinner"))
+            .and_then(|l| l.split(' ').nth(1))
+            .expect("the spinner's thread line")
+            .to_string();
+        let in_spin: u64 = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("stack "))
+            .filter(|l| l.starts_with(&format!("{id} 7 ")))
+            .filter(|l| l.contains("spin_until"))
+            .map(|l| l.split(' ').nth(2).unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert!(
+            in_spin > 20,
+            "samples in spin_until: {in_spin}
+{text}"
+        );
+    }
 
     #[test]
     fn what_is_asked_is_read_whole_or_not_at_all() {

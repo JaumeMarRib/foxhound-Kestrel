@@ -39,8 +39,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Settings and start for the foxhound-Kestrel layer (fork of foxhound)")]
 [assembly: AssemblyCompany("readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.3.6")]
-[assembly: AssemblyFileVersion("0.8.3.6")]
+[assembly: AssemblyVersion("0.8.3.7")]
+[assembly: AssemblyFileVersion("0.8.3.7")]
 
 namespace FoxhoundKestrel
 {
@@ -798,7 +798,8 @@ namespace FoxhoundKestrel
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
             "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
-            "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
+            "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=1", "VICTORY_POOL_SMALL_APART=1",
+            "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             "VICTORY_REPACK=1", "VICTORY_RELEASE_STALE_SLOTS=1", "VICTORY_MERGE_FILLS=1", "VICTORY_ALIAS_DIRECT=1",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
@@ -826,6 +827,10 @@ namespace FoxhoundKestrel
             "VICTORY_ASK_NEAR=1", "VICTORY_CARD_STEPS_ASIDE=1",
             "VICTORY_TEXTURE_TURN_MAX=64", "VICTORY_CARD_ALL=1",
             "VICTORY_JOURNAL_MIRROR=1", "VICTORY_DUAL_CCD=1",
+            // v0.8.3.7 pack: window room, sliced texture sweeps, driver cache eviction from working set,
+            // late-fence optimization, and verified DXIL shader passes (MASKED + LICM + mask recipes).
+            "VICTORY_WINDOW_ROOM=1", "VICTORY_TEXTURE_SWEEP_STEPS=1", "VICTORY_CACHE_FILES=1",
+            "VICTORY_LATE_FENCE=1", "VICTORY_SHADER_OPT=447", "VICTORY_MASK_RECIPES=1",
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -865,6 +870,8 @@ namespace FoxhoundKestrel
             "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_SECTION_MB", "VICTORY_COPY_BACK", "VICTORY_REPACK",
             "VICTORY_RELEASE_STALE_SLOTS", "VICTORY_MERGE_FILLS", "VICTORY_ALIAS_DIRECT", "VICTORY_INDEX_HEAP_SPANS",
             "VICTORY_SLOW_FRAMES", "VICTORY_RT_RESOLVE",
+            "VICTORY_POOL_SMALL_APART", "VICTORY_WINDOW_ROOM", "VICTORY_TEXTURE_SWEEP_STEPS",
+            "VICTORY_CACHE_FILES", "VICTORY_LATE_FENCE",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }

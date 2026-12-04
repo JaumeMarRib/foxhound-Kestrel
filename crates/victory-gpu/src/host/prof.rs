@@ -211,6 +211,29 @@ struct Sums {
     kinds: [(u64, u64); KINDS],
     by_key: HashMap<usize, (u64, u64, u8)>,
     lists: (u64, u64),
+    /// Ticks and stretches by the length of a stretch ([`length_bucket`]): of compute
+    /// (dispatches, indirect dispatches) and of drawing (draws of every kind).
+    lengths: [[(u64, u64); LENGTHS]; 2],
+}
+
+/// Upper edges, in microseconds, of the lengths a command's stretch is counted by: how much of
+/// the card's frame goes in commands so short that a fixed cost per command (the barrier and
+/// drain in front of it, the launch) can be most of them.
+const LENGTH_EDGES_US: [u64; 7] = [2, 5, 10, 20, 50, 100, 500];
+const LENGTHS: usize = LENGTH_EDGES_US.len() + 1;
+
+/// The bucket of a stretch of `us` microseconds: the first edge above it, or the last bucket.
+fn length_bucket(us: u64) -> usize {
+    LENGTH_EDGES_US.iter().position(|&edge| us < edge).unwrap_or(LENGTH_EDGES_US.len())
+}
+
+/// Which of [`Sums::lengths`] a kind of command counts in: 0 compute, 1 drawing.
+fn length_group(kind: u8) -> Option<usize> {
+    match kind {
+        DISPATCH | INDIRECT_DISPATCH => Some(0),
+        DRAW | INDEXED | MESH | INDIRECT_DRAW => Some(1),
+        _ => None,
+    }
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
@@ -325,6 +348,10 @@ pub(crate) fn harvest(list: &HostList) {
             let t = end - start;
             let k = &mut sums.kinds[kind as usize];
             *k = (k.0 + t, k.1 + 1);
+            if let Some(group) = length_group(kind) {
+                let bucket = &mut sums.lengths[group][length_bucket(t.saturating_mul(1_000_000) / limit.max(1))];
+                *bucket = (bucket.0 + t, bucket.1 + 1);
+            }
             if key != 0 {
                 let e = sums.by_key.entry(key).or_insert((0, 0, kind));
                 *e = (e.0 + t, e.1 + 1, e.2);
@@ -480,6 +507,26 @@ pub(crate) fn line() {
         dropped as f64 / timed,
         kinds.join(", ")
     );
+    let by_length = |group: usize| -> String {
+        let mut low = 0;
+        (0..LENGTHS)
+            .map(|i| {
+                let (t, n) = sums.lengths[group][i];
+                let span = match LENGTH_EDGES_US.get(i) {
+                    Some(&high) => format!("{low}-{high} us"),
+                    None => format!("{low}+ us"),
+                };
+                low = LENGTH_EDGES_US.get(i).copied().unwrap_or(low);
+                format!("{span} {:.2} ms ({:.0})", ms(t), n as f64 / timed)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    tracing::info!(
+        "card profile (VICTORY_PROFILE) per frame by the length of a command's stretch: compute {}; drawing {}",
+        by_length(0),
+        by_length(1)
+    );
     // By shader set, not pipeline object: one program set in several
     // pipelines (other states) is one entry.
     let names = NAMES_SEEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -560,5 +607,20 @@ mod tests {
     fn names_cover_every_kind() {
         assert_eq!(super::NAMES.len(), super::KINDS);
         assert_eq!(super::HW_RT_BUILDS as usize, super::KINDS - 1);
+    }
+
+    #[test]
+    fn a_stretch_counts_in_the_bucket_below_the_first_edge_above_it() {
+        use super::length_bucket;
+        assert_eq!(length_bucket(0), 0);
+        assert_eq!(length_bucket(1), 0);
+        assert_eq!(length_bucket(2), 1);
+        assert_eq!(length_bucket(9), 2);
+        assert_eq!(length_bucket(499), 6);
+        assert_eq!(length_bucket(500), 7);
+        assert_eq!(length_bucket(u64::MAX), 7);
+        assert_eq!(super::length_group(super::DISPATCH), Some(0));
+        assert_eq!(super::length_group(super::INDIRECT_DRAW), Some(1));
+        assert_eq!(super::length_group(super::COPY), None);
     }
 }

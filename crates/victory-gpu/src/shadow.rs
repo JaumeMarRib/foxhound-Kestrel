@@ -56,6 +56,9 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
+    /// Of a copy with two sides: its refreshes by the write watch or the guards, until its CPU
+    /// side is locked in the working set ([`crate::keep`]); [`SIDE_LOCKED`] once it is.
+    side_refreshes: std::sync::atomic::AtomicU32,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
@@ -365,6 +368,11 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
 pub(crate) fn card_room_kept() -> u64 {
+    windows_room_kept() + buffers_room_kept()
+}
+
+/// [`card_room_kept`] for the copies of title buffers.
+fn buffers_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
@@ -741,6 +749,50 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Whether the texture queue keeps room on the card for windows outside buffers as it does for
+/// the copies of title buffers (`VICTORY_WINDOW_ROOM=1`; off by default).
+///
+/// A window goes to the card only while four fifths of the card's budget are not in use
+/// ([`window_room_for`]). The textures fill the card past that as the world loads, so from then on
+/// every new window stays in the PC's memory, where shaders read it over the bus, while the
+/// windows on the card are let go one by one as they idle ([`let_go_idle`]) and their room is
+/// never used again (a session of 51 minutes on a 12 GB card: the copies only in the PC's memory
+/// went from 1.9 to 3.4 GB, and the frame at the same draw count from 36 to 50 ms; 2026-12-04).
+/// With the switch, the part of [`window_card_most`] no window holds counts as used for the
+/// texture queue ([`card_room_kept`]), and a window may go to the card up to 97 hundredths of
+/// the budget, as a buffer's copy does: its room was kept.
+fn window_room_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WINDOW_ROOM").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the texture queue keeps room on the card for windows outside buffers (VICTORY_WINDOW_ROOM=1)");
+        }
+        on
+    })
+}
+
+/// The room on the card kept for windows ([`window_room_on`]): what no window holds of `most`.
+fn windows_room_kept() -> u64 {
+    if !window_room_on() || !cards() {
+        return 0;
+    }
+    window_room_left(window_card_most(), WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
+
+/// What windows holding `alive` bytes on the card leave of the `most` they may hold.
+fn window_room_left(most: u64, alive: u64) -> u64 {
+    most.saturating_sub(alive)
+}
+
+/// Whether a window of `size` bytes may go to a card whose budget is `budget` with `used` of it in
+/// use: up to four fifths of the budget, or up to 97 hundredths when its room was kept
+/// (`kept`, [`window_room_on`]).
+fn window_fits(budget: u64, used: u64, size: u64, kept: bool) -> bool {
+    let line = if kept { budget / 100 * 97 } else { budget / 10 * 8 };
+    used + size <= line
+}
+
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
@@ -752,7 +804,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && !window_fits(budget, used, size, window_room_on())
     {
         return None;
     }
@@ -1576,6 +1628,44 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
         emit(&mut out, s, total_pieces);
     }
     out
+}
+
+#[cfg(test)]
+mod window_room_tests {
+    use super::{WindowPlace, WindowPlaces, count_window, window_fits, window_room_left};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_window_whose_room_was_kept_goes_to_a_card_past_four_fifths() {
+        let budget = 11_176 * MB;
+        // The card at 90 % of its budget, as after the textures filled it.
+        let used = budget / 10 * 9;
+        assert!(!window_fits(budget, used, 4 * MB, false), "without the switch: the PC's memory");
+        assert!(window_fits(budget, used, 4 * MB, true), "with its room kept: the card");
+        // Not past 97 hundredths, kept or not.
+        assert!(!window_fits(budget, budget / 100 * 97, 4 * MB, true));
+        // Under four fifths both go.
+        assert!(window_fits(budget, budget / 2, 4 * MB, false) && window_fits(budget, budget / 2, 4 * MB, true));
+    }
+
+    #[test]
+    fn the_room_kept_for_windows_is_what_none_holds() {
+        assert_eq!(window_room_left(1005 * MB, 0), 1005 * MB);
+        assert_eq!(window_room_left(1005 * MB, 960 * MB), 45 * MB);
+        assert_eq!(window_room_left(1005 * MB, 1100 * MB), 0);
+    }
+
+    #[test]
+    fn windows_are_counted_by_place_and_use() {
+        let mut out = WindowPlaces::default();
+        count_window(&mut out, WindowPlace::Pc, 4 * MB, true);
+        count_window(&mut out, WindowPlace::Pc, 2 * MB, false);
+        count_window(&mut out, WindowPlace::Card, 4 * MB, true);
+        assert_eq!(out.by[WindowPlace::Pc as usize], [2, 6 * MB, 1, 4 * MB]);
+        assert_eq!(out.by[WindowPlace::Card as usize], [1, 4 * MB, 1, 4 * MB]);
+        assert_eq!(out.by[WindowPlace::Tiled as usize], [0; 4]);
+    }
 }
 
 #[cfg(test)]
@@ -3403,6 +3493,25 @@ fn take_blocks() -> bool {
     crate::toggled!("VICTORY_TAKE_BLOCKS")
 }
 
+/// Whether a refresh notes the bytes it found changed for the card once, at
+/// its end, and not each 4 KiB as it goes (on by default;
+/// `VICTORY_DIRTY_BATCH=0`: as before). The same ranges are noted either way.
+fn dirty_batch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DIRTY_BATCH_IN_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::toggled!("VICTORY_DIRTY_BATCH")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`dirty_batch`] for this thread's refreshes, whatever the switch says.
+    pub(crate) static DIRTY_BATCH_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Times this thread took a copy's card list to note changed bytes.
+    pub(crate) static DIRTY_LOCKS_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -4562,8 +4671,56 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// [`Shadow::side_refreshes`] of a copy whose CPU side is locked; and whose title memory is
+/// locked as well ([`crate::keep::title_too`]).
+const SIDE_LOCKED: u32 = u32::MAX;
+const SIDE_AND_TITLE_LOCKED: u32 = u32::MAX - 1;
+
+impl Shadow {
+    /// A refresh of this copy by the write watch or the guards is done: a copy with two sides
+    /// refreshed [`crate::keep::HOT`] times has its CPU side locked in the working set, if
+    /// `VICTORY_LOCK_SIDES` leaves room.
+    fn keep_side(&self) {
+        if self.card.is_none() || self.tiled.is_some() || crate::keep::most() == 0 {
+            return;
+        }
+        let n = self.side_refreshes.load(Ordering::Relaxed);
+        if n > crate::keep::HOT {
+            return;
+        }
+        if n + 1 < crate::keep::HOT {
+            self.side_refreshes.store(n + 1, Ordering::Relaxed);
+            return;
+        }
+        // (One thread locks it: the others find it taken.)
+        if self.side_refreshes.compare_exchange(n, crate::keep::HOT + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let locked = crate::keep::lock(self.data, self.len as usize);
+        // The title's pages too, if asked (a view not all there is not locked).
+        let title = locked && crate::keep::title_too() && crate::keep::lock_title(self.start as usize as *const u8, self.len as usize);
+        // Not locked (no room): tried again after as many refreshes.
+        self.side_refreshes.store(
+            match (locked, title) {
+                (true, true) => SIDE_AND_TITLE_LOCKED,
+                (true, false) => SIDE_LOCKED,
+                _ => 0,
+            },
+            Ordering::Release,
+        );
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        let locked = *self.side_refreshes.get_mut();
+        if locked == SIDE_LOCKED || locked == SIDE_AND_TITLE_LOCKED {
+            // While the side is still mapped (the buffer goes after this).
+            crate::keep::unlocked(self.data, self.len as usize);
+        }
+        if locked == SIDE_AND_TITLE_LOCKED {
+            crate::keep::unlocked(self.start as usize as *const u8, self.len as usize);
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5209,6 +5366,79 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// The windows outside buffers by where the side shaders read lies, for the record of our memory
+/// (`crate::host::slow`): each place's windows and bytes, and of them those an ask used within the
+/// last second (`used`), with the bytes of windows' card sides and the most they may take.
+///
+/// A window in the PC's memory is read by shaders over the bus (`window_card_most`): whether
+/// windows still asked for every frame stand there, and how many, is what this says.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct WindowPlaces {
+    /// By [`WindowPlace`]: windows, bytes, windows used, bytes used.
+    pub(crate) by: [[u64; 4]; WindowPlace::COUNT],
+    /// Bytes of windows' card sides now, and [`window_card_most`].
+    pub(crate) card_room: [u64; 2],
+}
+
+/// Where the side of a window that shaders read lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowPlace {
+    /// Two sides, the shaders' in the card's memory.
+    Card = 0,
+    /// One side, in the PC's memory.
+    Pc = 1,
+    /// One buffer in card memory the CPU maps.
+    Mapped = 2,
+    /// The title's own memory in place.
+    InPlace = 3,
+    /// A tiled window.
+    Tiled = 4,
+}
+
+impl WindowPlace {
+    pub(crate) const COUNT: usize = 5;
+
+    fn of(shadow: &Shadow) -> WindowPlace {
+        if shadow.place.is_some() {
+            WindowPlace::InPlace
+        } else if shadow.tiled.is_some() {
+            WindowPlace::Tiled
+        } else if shadow.mapped {
+            WindowPlace::Mapped
+        } else if shadow.card.is_some() {
+            WindowPlace::Card
+        } else {
+            WindowPlace::Pc
+        }
+    }
+}
+
+/// [`WindowPlaces`] now: the windows' table is read under its read lock, each window once (a
+/// window may stand under several keys), and no copy is kept alive past the look.
+pub(crate) fn window_places() -> WindowPlaces {
+    let mut out = WindowPlaces::default();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::with_capacity(map.len());
+        for shadow in map.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)) {
+            let used = !crate::host::long_ago(shadow.used.load(Ordering::Relaxed), 1_000, 1);
+            count_window(&mut out, WindowPlace::of(shadow), shadow.len, used);
+        }
+    }
+    out.card_room = [WINDOW_CARD_BYTES.load(Ordering::Relaxed), window_card_most()];
+    out
+}
+
+fn count_window(out: &mut WindowPlaces, place: WindowPlace, len: u64, used: bool) {
+    let row = &mut out.by[place as usize];
+    row[0] += 1;
+    row[1] += len;
+    if used {
+        row[2] += 1;
+        row[3] += len;
+    }
+}
+
 /// For the release line of the PC's memory: host copies of title memory alive and the bytes of
 /// title memory they copy, and the snapshot buffers kept for reuse with the bytes they reserve.
 pub(crate) fn copies_alive() -> [u64; 4] {
@@ -5355,6 +5585,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
+            side_refreshes: Default::default(),
             width: Default::default(),
             buffer,
             data,
@@ -6502,6 +6733,7 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                self.keep_side();
                 return tally(0, copied);
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
@@ -6774,6 +7006,12 @@ impl Shadow {
                 at = next;
             }
         }
+        // With [`dirty_batch`] the 4 KiB found changed are noted once, at the
+        // end, under one lock each: the parts of a long refresh run on several
+        // threads, and noting each 4 KiB on its own had them all wait on the
+        // card's list (59 % of the CPU of `frame_of_refreshes`).
+        let batch = dirty_batch();
+        let mut found: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -6796,13 +7034,23 @@ impl Shadow {
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        if batch {
+                            push_dirty_runs(&mut found, [(at - start, next - start)]);
+                        } else {
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
                     }
                     at = next;
                 }
             }
         });
+        if !found.is_empty() {
+            // After the bytes are in, as above.
+            let runs: Vec<(usize, usize)> = found.iter().map(|&(a, b)| (a, b - a)).collect();
+            self.changed_runs(0, &runs);
+            self.card_changed_runs(found.into_iter());
+        }
         to - from
     }
 
@@ -6833,6 +7081,9 @@ impl Shadow {
         let mut stat_unchanged = 0u64;
         let mut stat_copied = 0u64;
         let mut stat_runs = 0u64;
+        // ([`dirty_batch`]: noted at the end, as in [`Shadow::take_landed`].)
+        let batch = dirty_batch();
+        let mut found: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
             RUNS.with_borrow_mut(|runs| {
                 title.resize(PAGE, 0);
@@ -6880,8 +7131,14 @@ impl Shadow {
                     for &(a, len) in runs.iter() {
                         held[a..a + len].copy_from_slice(&title[a..a + len]);
                     }
-                    self.changed_runs(at - start, runs);
-                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                    if batch {
+                        let mut sorted = runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)).collect::<Vec<_>>();
+                        sorted.sort_unstable();
+                        push_dirty_runs(&mut found, sorted);
+                    } else {
+                        self.changed_runs(at - start, runs);
+                        self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                    }
                     if let Some(was) = was {
                         // What goes up: the runs alone (a page taken whole is
                         // one run).
@@ -6899,6 +7156,11 @@ impl Shadow {
                 }
             });
         });
+        if !found.is_empty() {
+            let runs: Vec<(usize, usize)> = found.iter().map(|&(a, b)| (a, b - a)).collect();
+            self.changed_runs(0, &runs);
+            self.card_changed_runs(found.into_iter());
+        }
         if words_kept {
             WORDS_KEPT[1].fetch_add(stat_checked, Ordering::Relaxed);
             WORDS_KEPT[2].fetch_add(stat_copied, Ordering::Relaxed);
@@ -7162,6 +7424,8 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        DIRTY_LOCKS_IN_TEST.with(|n| n.set(n.get() + 1));
         push_dirty_runs(&mut dirty, runs);
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
@@ -10149,5 +10413,140 @@ mod write_combined_subrange_tests {
         assert!(!wc_subrange_enabled(false, false));
         assert!(wc_subrange_enabled(false, true));
         assert!(!wc_subrange_enabled(true, true), "VICTORY_WC_NO_BACK=0 turns the sub-range off");
+    }
+}
+
+#[cfg(test)]
+mod dirty_batch_tests {
+    use super::{DIRTY_BATCH_IN_TEST, DIRTY_LOCKS_IN_TEST, Shadow};
+    use std::cell::Cell;
+
+    /// A refresh that looks at landed pages 4 KiB at a time notes what it found changed for the
+    /// card in one go ([`super::dirty_batch`]): the same ranges as noting each 4 KiB, under one
+    /// lock and not one per 4 KiB, and the CPU's side holds the title's bytes either way.
+    #[test]
+    fn changed_bytes_found_by_a_refresh_are_noted_under_one_lock() {
+        const K: usize = 4096;
+        const LEN: usize = 32 * K;
+        let layout = std::alloc::Layout::from_size_align(LEN, 1 << 16).unwrap();
+        // SAFETY: plain allocations of `LEN` bytes, zeroed; let go at the end.
+        let (title, side) = unsafe { (std::alloc::alloc_zeroed(layout), std::alloc::alloc_zeroed(layout)) };
+        assert!(!title.is_null() && !side.is_null());
+        let changed = [1usize, 2, 5, 9, 17, 18, 19, 30];
+        for &page in &changed {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(page * K + 7).write(page as u8) };
+        }
+        let start = title as usize;
+        for batch in [false, true] {
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::write_bytes(side, 0, LEN) };
+            let copy = Shadow::unbacked(start as u64, side, LEN as u64, true);
+            copy.take_dirty();
+            DIRTY_BATCH_IN_TEST.with(|b| b.set(Some(batch)));
+            DIRTY_LOCKS_IN_TEST.with(|n| n.set(0));
+            copy.take_landed(start, start + LEN, true);
+            let locks = DIRTY_LOCKS_IN_TEST.with(Cell::get);
+            DIRTY_BATCH_IN_TEST.with(|b| b.set(None));
+            assert_eq!(
+                copy.take_dirty(),
+                vec![(K, 3 * K), (5 * K, 6 * K), (9 * K, 10 * K), (17 * K, 20 * K), (30 * K, 31 * K)],
+                "batch {batch}"
+            );
+            // SAFETY: both allocations, `LEN` bytes.
+            assert!(unsafe { std::slice::from_raw_parts(side, LEN) == std::slice::from_raw_parts(title, LEN) });
+            assert_eq!(locks, if batch { 1 } else { changed.len() as u64 }, "batch {batch}");
+        }
+        // SAFETY: allocated above with `layout`; the copies are never let go but never read again.
+        unsafe { std::alloc::dealloc(title, layout) };
+    }
+
+    /// The same for a copy that sends only the dwords the title changed ([`Shadow::take`] of
+    /// several 64 KiB pages): one lock for the call, and not one per page.
+    #[test]
+    fn changed_dwords_found_by_a_refresh_are_noted_under_one_lock() {
+        use super::{PAGE, Taken};
+        const LEN: usize = 8 * PAGE;
+        let layout = std::alloc::Layout::from_size_align(LEN, 1 << 16).unwrap();
+        // SAFETY: plain allocations of `LEN` bytes, zeroed.
+        let (title, side) = unsafe { (std::alloc::alloc_zeroed(layout), std::alloc::alloc_zeroed(layout)) };
+        assert!(!title.is_null() && !side.is_null());
+        let changed = [(0usize, 40usize), (1, 4), (1, 100), (3, 8), (6, 60_000), (7, 65_532)];
+        for &(page, at) in &changed {
+            // SAFETY: inside the allocation.
+            unsafe { title.add(page * PAGE + at).write(0x5a) };
+        }
+        let start = title as usize;
+        let mut each = Vec::new();
+        for batch in [false, true] {
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::write_bytes(side, 0, LEN) };
+            let copy = Shadow::unbacked(start as u64, side, LEN as u64, true);
+            copy.keep_stores();
+            copy.take_dirty();
+            DIRTY_BATCH_IN_TEST.with(|b| b.set(Some(batch)));
+            DIRTY_LOCKS_IN_TEST.with(|n| n.set(0));
+            copy.take(start, start + LEN, Taken::Pages);
+            let locks = DIRTY_LOCKS_IN_TEST.with(Cell::get);
+            DIRTY_BATCH_IN_TEST.with(|b| b.set(None));
+            let dirty = copy.take_dirty();
+            for &(page, at) in &changed {
+                let o = page * PAGE + at;
+                assert!(dirty.iter().any(|&(a, b)| a <= o && o < b), "batch {batch}: {o:#x} not noted in {dirty:x?}");
+            }
+            // SAFETY: both allocations, `LEN` bytes.
+            assert!(unsafe { std::slice::from_raw_parts(side, LEN) == std::slice::from_raw_parts(title, LEN) });
+            assert_eq!(locks, if batch { 1 } else { 5 }, "batch {batch}: pages with a change, or one");
+            each.push(dirty);
+        }
+        assert_eq!(each[0], each[1], "the same ranges noted either way");
+    }
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::{SIDE_LOCKED, Shadow};
+    use std::sync::atomic::Ordering;
+
+    /// A copy with two sides has its CPU side locked at its [`crate::keep::HOT`]th refresh, not
+    /// before, and only with `VICTORY_LOCK_SIDES`; a copy with one side never.
+    #[test]
+    fn a_side_is_locked_once_it_is_refreshed_often() {
+        let _one = crate::keep::TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const LEN: usize = 1 << 20;
+        let (two, one) = (vec![0u8; LEN].leak(), vec![0u8; LEN].leak());
+        let title = vec![0u8; LEN].leak().as_ptr() as u64;
+        let sided = Shadow::unbacked(title, two.as_mut_ptr(), LEN as u64, true);
+        let plain = Shadow::unbacked(title, one.as_mut_ptr(), LEN as u64, false);
+        // Off: nothing counted.
+        crate::keep::MOST_IN_TEST.with(|m| m.set(Some(0)));
+        sided.keep_side();
+        assert_eq!(sided.side_refreshes.load(Ordering::Relaxed), 0);
+        crate::keep::MOST_IN_TEST.with(|m| m.set(Some(64)));
+        for _ in 1..crate::keep::HOT {
+            sided.keep_side();
+            plain.keep_side();
+        }
+        assert_ne!(sided.side_refreshes.load(Ordering::Relaxed), SIDE_LOCKED);
+        sided.keep_side();
+        plain.keep_side();
+        assert_eq!(sided.side_refreshes.load(Ordering::Relaxed), SIDE_LOCKED);
+        assert_eq!(plain.side_refreshes.load(Ordering::Relaxed), 0);
+        // (`unbacked` copies are held elsewhere too: their drop does not come here.)
+        crate::keep::unlocked(two.as_ptr(), LEN);
+        // With the title's pages: both locked, under the same most.
+        let other = vec![0u8; LEN].leak();
+        let both = Shadow::unbacked(title, other.as_mut_ptr(), LEN as u64, true);
+        crate::keep::TITLE_IN_TEST.with(|t| t.set(Some(true)));
+        for _ in 0..crate::keep::HOT {
+            both.keep_side();
+        }
+        assert_eq!(both.side_refreshes.load(Ordering::Relaxed), super::SIDE_AND_TITLE_LOCKED);
+        assert_eq!(crate::keep::LOCKED[0].load(Ordering::Relaxed), 2 * LEN as u64);
+        crate::keep::unlocked(other.as_ptr(), LEN);
+        crate::keep::unlocked(title as usize as *const u8, LEN);
+        assert_eq!(crate::keep::LOCKED[0].load(Ordering::Relaxed), 0);
+        crate::keep::TITLE_IN_TEST.with(|t| t.set(None));
+        crate::keep::MOST_IN_TEST.with(|m| m.set(None));
     }
 }

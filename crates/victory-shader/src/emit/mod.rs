@@ -97,6 +97,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod paired_tests;
 #[cfg(all(test, windows))]
+mod replay_tests;
+#[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
 mod sampler;
@@ -405,10 +407,18 @@ pub fn builder_bounds() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
+///   128 a guarded write's select dropped where everything that reads it
+///   reads it only under the same guard (not on unless asked: `191`).
+///   256 pure loop-invariant instructions moved out of loops (from Darner;
+///   not on unless asked: `319` with the default, `447` with 128 too).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
@@ -649,6 +659,8 @@ thread_local! {
     /// A test's choice for [`paired_lanes`], for its thread only.
     pub(super) static TEST_PAIRED_LANES: std::cell::Cell<Option<PairedLanes>> =
         const { std::cell::Cell::new(None) };
+    /// A test's choice for [`shader_opt`], for its thread only.
+    pub(super) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// How many programs [`paired`] translated on this thread.
     pub(super) static TEST_PAIRED_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -2166,7 +2178,11 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        let (masked, licm) = (super::bitcode::opt::MASKED, super::bitcode::opt::LICM);
+        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("255")), all & !licm);
+        assert_eq!(parse_shader_opt(Some("127")), all & !masked & !licm);
+        assert_eq!(parse_shader_opt(Some("319")), usual | licm);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

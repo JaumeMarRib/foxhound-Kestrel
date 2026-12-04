@@ -77,5 +77,6 @@ Thumbs.db
 # The D3D12 Agility SDK runtime scripts\get-d3d12.ps1 fetches (Microsoft's, not part of this repository)
 /agility/
 
-# Local Spanish upload guide (keep local, do not push)
+# Local Spanish upload guide and local PortWatch play launcher (keep local, do not push)
 /GUIA_SUBIDA_PORTWATCH.txt
+/Jugar-PortWatch.ps1

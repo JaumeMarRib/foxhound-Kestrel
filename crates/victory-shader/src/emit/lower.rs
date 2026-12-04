@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, BvhNodes, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Recipe, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -352,6 +352,15 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// `VICTORY_MASK_RECIPES`: per lane boolean, the i1 operations it takes and whether its
+    /// recipe ([`Recipe`]) takes fewer than its decision nodes.
+    recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Those whose search the depth limit cut, with the depth it started at.
+    recipe_cost_cut: HashMap<Bool, (usize, bool, usize)>,
+    /// Per lane boolean: its node count and the variables it tests.
+    bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
+    /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
+    recipe_nest: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -846,6 +855,28 @@ fn need(block: usize) {
             n.push(block);
         }
     });
+}
+
+/// `VICTORY_FIRSTLANE_UNIFORM=1` (off by default, keyed by the shader cache): a `v_readfirstlane`
+/// of a VGPR value every lane holds alike ([`lane_uniform`], without LDS reads) is the lane's own
+/// value, so no `WaveReadLaneFirst` is emitted for it, in programs of any wave size. The console's
+/// compiler keeps values made of scalars in VGPRs and reads them back with `v_readfirstlane` (a
+/// march loop's constants); the host's call is a cross-lane read the host compiler cannot move or
+/// drop. Exact: the first lane's value is every lane's; the lanes past a dispatch's count of
+/// threads leave at once here ([`lower_counted`]). Ported from Darner (git.gtahub.st/TrustNo1/
+/// Darner, PR #312, dc9ff96454): -0.69 ms in their house-pan replay, picture identical [theirs].
+pub(crate) fn firstlane_uniform_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIRSTLANE_UNIFORM_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_UNIFORM").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRSTLANE_UNIFORM_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
@@ -2443,6 +2474,10 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            recipe_cost: HashMap::new(),
+            recipe_cost_cut: HashMap::new(),
+            bool_shape: HashMap::new(),
+            recipe_nest: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -2509,6 +2544,11 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
                 }
+                // `VICTORY_FIRSTLANE_UNIFORM`: without an exchange too (no loads, no LDS reads)
+                None if firstlane_uniform_on() => match all_lane_blocks(x.st) {
+                    Some(all) => lane_uniform(p, x.st, &all, false, &HashSet::new()),
+                    None => HashSet::new(),
+                },
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
@@ -5383,6 +5423,131 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        if crate::structure::mask_recipes()
+            && self.recipe_nest < 4 * crate::structure::RECIPE_DEPTH
+            && let Some(rc) = self.recipe_plan(b, at)
+        {
+            self.recipe_nest += 1;
+            let v = self.boolean_recipe(rc, at);
+            self.recipe_nest -= 1;
+            let v = v?;
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        self.boolean_nodes(b, at)
+    }
+
+    /// [`Self::boolean`] by `b`'s recipe: one i1 operation over its operands (Darner PR #312).
+    fn boolean_recipe(&mut self, rc: Recipe, at: usize) -> Result<V, Why> {
+        Ok(match rc {
+            Recipe::And(x, y) | Recipe::Or(x, y) | Recipe::Xor(x, y) => {
+                let (x, y) = (self.boolean(x, at)?, self.boolean(y, at)?);
+                let op = match rc {
+                    Recipe::And(..) => Bin::And,
+                    Recipe::Or(..) => Bin::Or,
+                    _ => Bin::Xor,
+                };
+                self.s.m.bin(at, op, x, y)
+            }
+            Recipe::Not(x) => {
+                let x = self.boolean(x, at)?;
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, x, t)
+            }
+            Recipe::Ite(f, x, y) => {
+                let (f, x, y) = (self.boolean(f, at)?, self.boolean(x, at)?, self.boolean(y, at)?);
+                self.s.m.select(at, f, x, y)
+            }
+        })
+    }
+
+    fn bool_shape(&mut self, b: Bool) -> (usize, std::rc::Rc<Vec<u32>>) {
+        if let Some(s) = self.bool_shape.get(&b) {
+            return s.clone();
+        }
+        let (n, vars) = self.x.st.bools.shape(b);
+        let s = (n, std::rc::Rc::new(vars));
+        self.bool_shape.insert(b, s.clone());
+        s
+    }
+
+    /// The i1 operations `b` takes ([`Self::boolean`]), and whether by its recipe: where
+    /// the recipe's operands test no variable `b` does not (so each is made of values the
+    /// nodes would read) and take fewer operations than `b`'s nodes, one each.
+    fn recipe_cost(&mut self, b: Bool, depth: usize) -> (usize, bool) {
+        let (cost, by_recipe, _) = self.recipe_cost_cut(b, depth);
+        (cost, by_recipe)
+    }
+
+    /// `b`'s recipe, where [`Self::boolean`] at `at` makes `b` in fewer operations by it
+    /// than by its nodes: operands already made there cost nothing.
+    fn recipe_plan(&mut self, b: Bool, at: usize) -> Option<Recipe> {
+        let rc = self.x.st.bools.recipe(b)?;
+        if !self.recipe_fits(b, rc) {
+            return None;
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut cost = 1usize;
+        for x in rc.operands() {
+            if !self.bools.contains_key(&(at, x)) {
+                cost += self.recipe_cost(x, 0).0;
+            }
+        }
+        (cost < nodes).then_some(rc)
+    }
+
+    /// Whether `rc`'s operands test no variable `b` does not.
+    fn recipe_fits(&mut self, b: Bool, rc: Recipe) -> bool {
+        let (_, vars) = self.bool_shape(b);
+        rc.operands().into_iter().all(|x| {
+            let (_, xv) = self.bool_shape(x);
+            xv.iter().all(|v| vars.binary_search(v).is_ok())
+        })
+    }
+
+    /// [`Self::recipe_cost`], and whether the depth limit cut the search (such a cost is
+    /// not remembered: asked again from nearer the top, the recipe may be followed).
+    fn recipe_cost_cut(&mut self, b: Bool, depth: usize) -> (usize, bool, bool) {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return (0, false, false);
+        }
+        if let Some(&(c, r)) = self.recipe_cost.get(&b) {
+            return (c, r, false);
+        }
+        // (one found from as near the top or nearer: as good, and the search stays linear)
+        if let Some(&(c, r, d)) = self.recipe_cost_cut.get(&b)
+            && d <= depth
+        {
+            return (c, r, true);
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut best = (nodes, false);
+        let mut cut = false;
+        if let Some(rc) = self.x.st.bools.recipe(b) {
+            if depth >= crate::structure::RECIPE_DEPTH {
+                cut = true;
+            } else if self.recipe_fits(b, rc) {
+                let mut cost = 1usize;
+                for x in rc.operands() {
+                    let (c, _, xcut) = self.recipe_cost_cut(x, depth + 1);
+                    cost += c;
+                    cut |= xcut;
+                }
+                if cost < nodes {
+                    best = (cost, true);
+                }
+            }
+        }
+        if cut {
+            self.recipe_cost_cut.insert(b, (best.0, best.1, depth));
+        } else {
+            self.recipe_cost.insert(b, best);
+        }
+        (best.0, best.1, cut)
+    }
+
+    /// [`Self::boolean`] by `b`'s decision nodes, one i1 operation each.
+    fn boolean_nodes(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
@@ -10933,7 +11098,6 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
@@ -10942,6 +11106,12 @@ impl<'a> Lower<'a> {
                     }
                     _ => true,
                 };
+                // `VICTORY_FIRSTLANE_UNIFORM=1`: every lane holds the first lane's value (before
+                // `first_lane`, which emits the read)
+                if alike && matches!(v.src.first(), Some(Operand::Vector { .. })) && firstlane_uniform_on() {
+                    return int(self, a);
+                }
+                let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
@@ -15739,6 +15909,71 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    /// `VICTORY_FIRSTLANE_UNIFORM=1`: the first lane of a VGPR every lane holds alike (a sum of
+    /// two root constants made in VGPRs) is each lane's own value, with no wave operation; off,
+    /// the read of the first lane stays.
+    #[test]
+    fn a_first_lane_read_of_a_value_every_lane_holds_is_the_lanes_own() {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        // v_mov_b32 v1..v4, s0..s3
+        words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+        words.extend_from_slice(&[
+            0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+            0x7E18_0501, // v_readfirstlane_b32 s12, v1
+            0x7E00_020C, // v_mov_b32 v0, s12
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ]);
+        let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        // A wave of 32 threads: in a program of one thread the first lane is the own one.
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![constants, root(RootType::Table, 4, 1)],
+            used: vec![buffer],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let ops = |on| {
+            let was = super::FIRSTLANE_UNIFORM_IN_TEST.replace(Some(on));
+            let l = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            super::FIRSTLANE_UNIFORM_IN_TEST.set(was);
+            l.unwrap().wave_ops
+        };
+        assert!(ops(false), "off: the first lane is read");
+        assert!(!ops(true), "on: no wave operation");
     }
 
     #[test]

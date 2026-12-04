@@ -11,8 +11,16 @@ foxhound-Kestrel is an independent performance- and stability-focused fork built
 | 12-min traversal median (draw-matched) | 60.9 ms (56.7 ms) | **49.4 ms (44.3 ms)** |
 | 12-min traversal `p90` / frames >100 ms | 76.2 ms / 3.2% | **54.0 ms / 1.0%** |
 | 12-min worst frame spike | 699 ms | **190 ms** |
+| VRAM usage (still scene, `POOL_SMALL_APART`) | 11.76 GB | **9.42 GB (−2.2 GB)** |
 | Private RAM peak (32 GB PC) | 30.2–31.1 GB | **~28–29 GB** (~2 GB saved) |
-| Device removed / crashes | 0 | **0** (including 32-min live session) |
+| Device removed / crashes | 0 | **0** (including 32-min & 51-min live sessions) |
+
+## Added in v0.8.3.7 (over v0.8.3.6)
+- **Small texture segregation (`VICTORY_POOL_SMALL=1`, `VICTORY_POOL_SMALL_APART=1`)**: allocates small textures out of dedicated blocks so they no longer punch holes in 64 MiB blocks — cuts wasted block space from **1,822 → 484 MB** and total VRAM from **11,757 → 9,419 MB (−2.2 GB)** while increasing textures fitting in VRAM from **2,604 → 3,613 MB** with 0 crashes.
+- **Working-set & sweep tuning (`VICTORY_CACHE_FILES=1`, `VICTORY_TEXTURE_SWEEP_STEPS=1`, `VICTORY_WINDOW_ROOM=1`)**: evicts driver shader-cache files from the host working set, slices texture sweeps between submissions, and tracks card room for host windows.
+- **Late-fence optimization (`VICTORY_LATE_FENCE=1`)**: avoids stalling the submission thread on fences already satisfied behind in-flight work.
+- **DXIL translator passes (`VICTORY_SHADER_OPT=447`, `VICTORY_MASK_RECIPES=1`)**: adds guarded-write select elimination (`MASKED`, bit 128), pure loop-invariant code motion (`LICM`, bit 256), and `i1` mask recipes (Darner #312), cutting DXIL length by 9–21% on heavy shaders with bit-identical verified output.
+- **GPU duration-bucketed profiler (`host/prof.rs`)**: adds per-duration-bucket breakdown under `VICTORY_PROFILE=1` (zero runtime cost when off).
 
 ## Key engineering changes
 

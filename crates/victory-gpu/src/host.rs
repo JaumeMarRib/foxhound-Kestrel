@@ -567,6 +567,7 @@ fn sweep() {
     took(0);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
+    crate::driver_cache::look();
     took(1);
     crate::shadow::let_go_idle();
     took(2);
@@ -5315,6 +5316,7 @@ pub(crate) mod heap_order;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
+pub(crate) mod late_fence;
 pub(crate) mod prof;
 
 /// Puts the profile's end stamp and resolve into a host list when dropped
@@ -7700,6 +7702,8 @@ impl Host {
                 upcheck::at_rest(self);
             }
             sweep();
+            // (A slice of the textures' sweep, with `VICTORY_TEXTURE_SWEEP_STEPS`.)
+            crate::resource::sweep_step();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
@@ -10519,11 +10523,12 @@ fn submit_split_line(frames: f64) {
     }
     // `VICTORY_GUARD_PAGES` (log only): pages opened by write faults against blocks.
     if crate::watch::guard_pages_on() {
-        let [one_page, whole, pages, blocks] =
+        let [one_page, whole, pages, blocks, kept] =
             crate::watch::GUARD_PAGES.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
             "guards by the page per frame (VICTORY_GUARD_PAGES): write faults that opened one 4 KiB page {one_page:.0}, blocks \
-             opened whole (past the page limit, or hot) {whole:.0}; askings told {pages:.0} pages of {blocks:.0} blocks by the page"
+             opened whole (past the page limit, or hot) {whole:.0}; askings told {pages:.0} pages of {blocks:.0} blocks by the page, \
+             {kept:.0} of them left open (VICTORY_PAGE_KEEP)"
         );
     }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -13168,6 +13173,9 @@ impl Meter {
                         tracing::info!("{line}");
                     }
                     crate::residency::memory_map_line();
+                    if let Some(line) = crate::driver_cache::line() {
+                        tracing::info!("{line}");
+                    }
                 }
             }
         }
@@ -14746,6 +14754,9 @@ mod refresh_tests {
     use super::Batch;
     use crate::shadow::Shadow;
     use std::sync::Arc;
+
+    #[path = "../refresh_bench.rs"]
+    mod game_like;
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
         VirtualAlloc,
@@ -15615,8 +15626,9 @@ mod refresh_tests {
         let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
         let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
         let (mut sum, mut landing) = (0.0, 0.0);
-        const FRAMES: usize = 12;
-        for frame in 0..FRAMES {
+        // `VICTORY_BENCH_FRAMES=<n>`: more frames (for a profiler to sample).
+        let frames: usize = std::env::var("VICTORY_BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(12).max(3);
+        for frame in 0..frames {
             let mut took = [0f64; 2];
             for i in 0..30 {
                 // The title's writes, and the relay's beside the submission.
@@ -15673,15 +15685,34 @@ mod refresh_tests {
             "VICTORY_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
              others {:.2} (best {:.2}); the landing thread's puts {:.2}",
             crate::watch::light(),
-            sum / (FRAMES - 2) as f64,
-            asking[0] / (FRAMES - 2) as f64,
+            sum / (frames - 2) as f64,
+            asking[0] / (frames - 2) as f64,
             best[0],
-            asking[1] / (FRAMES - 2) as f64,
+            asking[1] / (frames - 2) as f64,
             best[1],
-            landing / (FRAMES - 2) as f64,
+            landing / (frames - 2) as f64,
         );
         #[cfg(feature = "diagnostics")]
-        println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+        println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / frames as u64));
+        // Where the refreshes' time went, per frame, all threads.
+        let per = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / frames as f64;
+        let paths = &crate::shadow::REFRESH_PATHS;
+        let asked = &crate::shadow::WATCH_ASKED;
+        let kernel = &crate::watch::KERNEL_ASKS;
+        println!(
+            "per frame, all threads: refreshes by the watch {:.0}, {:.1} MB copied, {:.2} ms; compared {:.0} {:.2} ms; whole {:.0}              {:.2} ms; asking {:.0} calls {:.2} ms; kernel askings {:.0} {:.2} ms",
+            per(&paths[0][0]),
+            per(&paths[0][2]) / (1 << 20) as f64,
+            per(&paths[0][3]) / 1e3,
+            per(&paths[1][0]),
+            per(&paths[1][3]) / 1e3,
+            per(&paths[2][0]),
+            per(&paths[2][3]) / 1e3,
+            per(&asked[0]),
+            per(&asked[1]) / 1e3,
+            per(&kernel[0]),
+            per(&kernel[3]) / 1e6,
+        );
     }
 }
 

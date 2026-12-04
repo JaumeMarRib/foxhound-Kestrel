@@ -598,6 +598,17 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(windows)]
     settings_dump(image.base(), image.info().size_of_image as usize);
+    // Where the process's time goes, by thread and function (`VICTORY_PROFILE=<from>,<to>,<ms>,<file>`).
+    #[cfg(windows)]
+    {
+        victory_loader::profile_title(image.base(), image.info().size_of_image as usize);
+        // The frame's phase is counted only in the diagnostics build.
+        #[cfg(feature = "diagnostics")]
+        let phase: fn() -> u32 = victory_hle::frame_phase;
+        #[cfg(not(feature = "diagnostics"))]
+        let phase: fn() -> u32 = || 0;
+        victory_loader::profile_on_schedule(phase);
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -625,7 +636,6 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
-    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
