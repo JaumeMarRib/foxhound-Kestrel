@@ -148,11 +148,24 @@ pub(crate) fn wanted(n: u64) -> bool {
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
     // In the world: every 8th frame's picture, a timeline of the first scene
-    // heavy scene (its shots do not fall on the same frame numbers from run to
-    // run, so single frames cannot be compared between runs).
+    // (its shots do not fall on the same frame numbers from run to run, so single
+    // frames cannot be compared between runs), or every `VICTORY_CAPTURE_EVERY`th.
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
-    let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
+    let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(world_every());
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+}
+
+/// In the world, every how many frames a picture is saved
+/// (`VICTORY_CAPTURE_EVERY`; 8 unless given): each costs a read-back and a
+/// PNG, which slows the run and fills the disk.
+fn world_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| every_of(std::env::var("VICTORY_CAPTURE_EVERY").ok().as_deref()))
+}
+
+/// [`world_every`] of the variable's value.
+fn every_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -843,6 +856,14 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_world_capture_interval_is_eight_unless_a_positive_number_is_given() {
+        assert_eq!(super::every_of(None), 8);
+        assert_eq!(super::every_of(Some(" 600 ")), 600);
+        assert_eq!(super::every_of(Some("0")), 8);
+        assert_eq!(super::every_of(Some("often")), 8);
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

@@ -47,6 +47,9 @@ pub const ROLES: &[&str] = &[
     "rt_resolve",
     "probe_ray_activation",
     "cull_census",
+    // Pixel shaders whose static samplers are made linear (`VICTORY_STATIC_SAMPLERS_LINEAR=profile`; after
+    // ProjectLeonida/mandy 9cd740fed, LEONIDA_STATIC_SAMPLERS_LINEAR).
+    "static_samplers_linear",
     "ambient.",
     "water.",
     "pass.",

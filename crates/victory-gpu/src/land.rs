@@ -203,7 +203,14 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// [`State::running`] again, read without the lock ([`SPINS`]).
+    busy: std::sync::atomic::AtomicUsize,
 }
+
+/// How many times the caller of a batch looks for its helpers to be done
+/// before it sleeps for them, some tens of microseconds: most of them are
+/// inside their last job then, and a sleep and a wake cost more than that.
+const SPINS: u32 = 2000;
 
 struct State {
     /// What to do with each number below `count`.
@@ -234,6 +241,7 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            busy: std::sync::atomic::AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -257,6 +265,7 @@ impl Pool {
                 continue;
             };
             state.running += 1;
+            self.busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             drop(state);
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
@@ -264,6 +273,7 @@ impl Pool {
             working.end();
             state = self.state();
             state.running -= 1;
+            self.busy.fetch_sub(1, std::sync::atomic::Ordering::Release);
             state.panicked |= ran.is_err();
             if state.running == 0 {
                 self.idle.notify_all();
@@ -300,6 +310,16 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        if state.running > 0 {
+            drop(state);
+            for _ in 0..SPINS {
+                if self.busy.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -544,6 +564,9 @@ impl Notes {
     }
 }
 
+/// Pieces whose differing bytes title memory held already ([`piece_at`]), since the start.
+pub(crate) static SAME: AtomicU64 = AtomicU64::new(0);
+
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
 /// which the card wrote, go into title memory from `title` on and into
 /// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
@@ -607,6 +630,35 @@ unsafe fn piece_at(
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
             return 0;
         };
+        // What differs from the reference but is in title memory already: a copy at its place in a list that
+        // title memory took when it was submitted (`crate::host::placed_is_titles`). Nothing goes in, so no
+        // guard is opened and no shader's write is noted for the pages (the note made every such copy look
+        // like a shader's write to its page for 600 frames, which is what the rule asks about); the reference
+        // takes the bytes. `VICTORY_LAND_SAME=0`: put and noted as before.
+        // After ProjectLeonida/mandy b7a58349f (NotRexed), LEONIDA_LAND_SAME.
+        if crate::toggled!("VICTORY_LAND_SAME") {
+            let mut same = true;
+            let mut there = [0u8; PAGE];
+            for_pages(title, parts, |from, n| {
+                if same && differing[(title + from) / PAGE - base] {
+                    let there = &mut there[..n];
+                    // SAFETY: the caller's: `now` is ours for the part's bytes.
+                    let card = unsafe { std::slice::from_raw_parts(now.add(from), n) };
+                    same = crate::host::read_into((title + from) as *const u8, there) && there == card;
+                }
+            });
+            if same {
+                for_pages(title, parts, |from, n| {
+                    count(stat::PAGES, 1);
+                    if differing[(title + from) / PAGE - base] {
+                        // SAFETY: the caller's: both are ours for the part's bytes, and nothing else writes `held`.
+                        unsafe { std::ptr::copy_nonoverlapping(now.add(from), held.add(from), n) };
+                    }
+                });
+                SAME.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+        }
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();

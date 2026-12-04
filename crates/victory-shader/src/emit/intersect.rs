@@ -88,6 +88,25 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// The tests' way to translate as with `VICTORY_BVH_MISS=1` ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the node test misses every node and reads nothing: `VICTORY_BVH_MISS=1` asks for it
+/// while the title's builder is off (`VICTORY_BVH_BUILDER` not 1). Without structures a walk over
+/// the memory they should be in follows garbage nodes and may not end; with this every ray ends at
+/// the root, as with every ray a miss. The title's resolve and ray-activation programs then run
+/// (`VICTORY_RT_RESOLVE=1`, `VICTORY_ACTIVATE_RAYS`) with nothing hit, which mandy found left no
+/// magenta blocks in foliage in shade (klbf-lab 64ff6a0). After ProjectLeonida/mandy
+/// (`LEONIDA_BVH_MISS`, from trustno1-coder/VIctory-NVIDIA 0721b910 and 41c11df7). Part of the
+/// translation: the shader cache keys on it.
+pub(in crate::emit) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") && !structures_built())
 }
 
 thread_local! {
@@ -301,6 +320,22 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.select(c, is_box, boxes[k], leaf);
                 self.write(inst, Reg::V(dst + k as u8), r, guard);
             }
+            return Ok(());
+        }
+        if bvh_miss() {
+            // No structures: a box enters no child, anything else is missed ([`bvh_miss`]).
+            // Nothing is read, and nothing is asked of the directory of title memory, so a walk
+            // ends at its first node.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            let _ = ray;
             return Ok(());
         }
         let at = match nodes {

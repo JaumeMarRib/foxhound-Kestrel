@@ -108,6 +108,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
+    /// doubles (which need the double extensions flag). After ProjectLeonida/mandy 8d300d783.
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -228,6 +231,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Calls that read the same all through a run of the shader ([`Module::mark_pure`]).
+    pure_loads: std::collections::HashSet<u32>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
 }
@@ -393,6 +398,14 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks the call `v` as reading what nothing changes while the shader runs, so that the
+    /// optimiser reuses it past stores and across blocks. From VIctory-xmem 36df108059 (Erik).
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 

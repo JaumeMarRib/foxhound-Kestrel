@@ -297,6 +297,19 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
+fn small_copy_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_COPY_SCRATCH").as_deref() == Ok("1"))
+}
+
+fn scratch_capacity(end: u64, has_slots: bool) -> u64 {
+    debug_assert!(end <= BETWEEN);
+    if has_slots || !small_copy_scratch() { BETWEEN } else { end.max(64 << 10).next_power_of_two() }
+}
+
+// Difference from allocating BETWEEN for every live Own; not DXGI residency.
+static SCRATCH_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The most steps of a submission done this way.
 const MOST: usize = 16384;
 
@@ -690,6 +703,35 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     Ok(out)
 }
 
+/// Whether `chosen` (steps of `does` to be done on the card) is right without
+/// the submission being cut at its copies at their place. [`read_behind_placed`]
+/// lets [`plan`] keep steps ahead of such a copy that touch its bytes, as
+/// `VICTORY_PLACED_ORDER` does, but nothing cuts the submission then: only a
+/// fill may stand there. It reads before the copy on the card as it did in the
+/// list. A buffer copy there would be done after the CPU had taken the copy at
+/// its place's source and put its bytes in title memory.
+///
+/// A fill that touches the copy's destination is refused too if a later refresh
+/// does: the CPU may write title memory there at submission, and the refresh
+/// would send those bytes up before our list reads them. (Whatever is in the
+/// air as the plan is made: those flights may have landed by the time the
+/// submission asks again where the copy is to be done.)
+fn ahead_of_placed_sound(does: &[Does], chosen: &[(usize, u32)]) -> bool {
+    does.iter().enumerate().all(|(p, d)| {
+        let Does::Placed { dst, src, len } = *d else {
+            return true;
+        };
+        let (to, from) = ((dst, dst + len), (src, src + len));
+        chosen.iter().filter(|&&(i, _)| i < p).all(|&(i, _)| match does[i] {
+            Does::Fill { src: s, len: n, .. } => {
+                !meet((s, s + n), to) || !does[p + 1..].iter().any(|r| matches!(*r, Does::Refresh { from: a, to: b, .. } if meet((a, b), to)))
+            }
+            Does::Copy { dst: d, src: s, len: n, .. } => !(meet((d, d + n), to) || meet((d, d + n), from) || meet((s, s + n), to)),
+            _ => true,
+        })
+    })
+}
+
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
@@ -919,16 +961,25 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, and its buffer (at most [`BETWEEN`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    capacity: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
 // thread at a time (the submitting one until it is sent, then the one that
 // lands it, then nobody until it is taken out of `POOL`).
 unsafe impl Send for Own {}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        if self.capacity < BETWEEN {
+            SCRATCH_SAVED.fetch_sub(BETWEEN - self.capacity, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
@@ -1303,6 +1354,9 @@ impl Host {
             }
         }
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        if by_source && !placed_order() && !ahead_of_placed_sound(&does, &chosen) {
+            return Err(BEHIND_PLACED);
+        }
         if chosen.is_empty() {
             // (Nothing for the card: the submission waits as without its steps, which covers the
             // copies at their place.)
@@ -1402,9 +1456,11 @@ impl Host {
         }
         // Where each place's bytes go in the buffer between: places read by a
         // slot are constant buffer views, whose address must be on 256 bytes.
+        let mut has_slots = false;
         for op in &ops {
             if matches!(op.to, To::Slot(..)) {
                 read_at[op.at as usize].slot = true;
+                has_slots = true;
             }
         }
         let read_spans = lay_out(&mut read_at, join_gap());
@@ -1417,7 +1473,7 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(own) = self.own_list(scratch_capacity(end, has_slots)) else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1559,16 +1615,41 @@ impl Host {
     }
 
     /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        if let Some(own) = pooled {
+    fn own_list(&self, need: u64) -> Option<Own> {
+        let pooled = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.last().is_some_and(|o| o.capacity < need) {
+                let i = pool.iter().rposition(|o| o.capacity >= need).unwrap_or(pool.len() - 1);
+                Some(pool.swap_remove(i))
+            } else {
+                pool.pop()
+            }
+        };
+        if let Some(mut own) = pooled {
+            if own.capacity < need {
+                // Only copy-only lists have a short buffer. It has landed, and
+                // no descriptor (including one without slot holds) ever named it.
+                let Some(new) = self.uav_buffer(need) else {
+                    POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+                    return None;
+                };
+                name(&new, || "copies of title memory on the card".into());
+                own.list.reset();
+                SCRATCH_SAVED.fetch_sub(need - own.capacity, Ordering::Relaxed);
+                own.capacity = need;
+                own.between = new;
+                return Some(own);
+            }
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(need)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        if need < BETWEEN {
+            SCRATCH_SAVED.fetch_add(BETWEEN - need, Ordering::Relaxed);
+        }
+        Some(Own { list, between, capacity: need })
     }
 }
 
@@ -1629,6 +1710,10 @@ pub(super) fn log(frames: f64) {
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if small_copy_scratch() {
+        tracing::info!("copy-only scratch: {} KiB less requested than fixed 4 MiB buffers",
+            SCRATCH_SAVED.load(Ordering::Relaxed) / 1024);
+    }
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
          copies, {:.1} KB in {:.1} copies into the buffer between (VICTORY_CARD_STEPS_JOIN={}); {:.2} submissions refused \
@@ -1981,6 +2066,29 @@ mod tests {
     }
 
     #[test]
+    fn only_fills_may_stand_ahead_of_a_copy_at_its_place_without_a_cut() {
+        let placed = Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 };
+        let taken = [(0, 0)];
+        // A fill that reads the destination before the copy.
+        let does = [fill(0x1080, 0x100, true), placed];
+        assert!(ahead_of_placed_sound(&does, &taken));
+        // A buffer copy that writes the source, or the destination, or reads the destination.
+        for ahead in [copy(0x9000, 0x4000, 0x100, true), copy(0x1100, 0x4000, 0x100, true), copy(0x4000, 0x1100, 0x100, true)] {
+            assert!(!ahead_of_placed_sound(&[ahead, placed], &taken), "{ahead:?}");
+            // Not taken, it stays on the CPU in its own order.
+            assert!(ahead_of_placed_sound(&[ahead, placed], &[]));
+        }
+        // A copy elsewhere.
+        assert!(ahead_of_placed_sound(&[copy(0x4000, 0x5000, 0x100, true), placed], &taken));
+        // A refresh of the destination behind the copy: it could send what the CPU wrote there
+        // up ahead of the fill.
+        let refresh = Does::Refresh { shadow: 1, from: 0x1000, to: 0x1200 };
+        assert!(!ahead_of_placed_sound(&[fill(0x1080, 0x100, true), placed, refresh], &taken));
+        // A fill that reads elsewhere stands.
+        assert!(ahead_of_placed_sound(&[fill(0x4000, 0x100, true), placed], &taken));
+    }
+
+    #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
         assert!(plan(&[taken, Does::Run], 2, true, &mut None).is_err());
@@ -2017,6 +2125,59 @@ mod tests {
         assert!(holder(&writers, 104, 120).is_err());
     }
 
+    #[test]
+    #[ignore = "real GPU and isolated pool; run with small copy scratch off and on"]
+    fn copy_scratch_capacity_follows_only_unpublished_copies() {
+        let host = host().expect("hardware adapter required");
+        let active = small_copy_scratch();
+        assert!(POOL.lock().unwrap().is_empty());
+        let (input, data) = host.shared_buffer(65536).unwrap();
+        let (out, mapped) = host.shared_buffer(65536).unwrap();
+        unsafe {
+            std::slice::from_raw_parts_mut(data.cast::<u32>(), 16).fill(0xbefa_2310);
+            std::slice::from_raw_parts_mut(mapped.cast::<u32>(), 16).fill(0xaabb_99ff);
+        }
+        let mut taken = Vec::new();
+        let mut total = 0;
+        for (i, (end, slots, small)) in [(65536u64, false, 65536), (65540, false, 131072), (4, true, BETWEEN)]
+            .into_iter().enumerate()
+        {
+            let own = host.own_list(scratch_capacity(end, slots)).unwrap();
+            let desc = unsafe { own.between.GetDesc() };
+            assert_eq!(desc.Width, if active { small } else { BETWEEN });
+            total += unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+            let src = i as u64 * 8;
+            unsafe { data.cast::<u32>().add(i * 2).write(0xc0de_0000 + i as u32); }
+            record(true, &own.list.list, &own.between, &[(&input, src, end - 4, 4)], &[(&out, src, end - 4, 4)]);
+            own.list.close();
+            host.execute_sync_internal(&own.list);
+            assert_eq!(unsafe { mapped.cast::<u32>().add(i * 2).read() }, 0xc0de_0000 + i as u32);
+            assert_eq!(unsafe { mapped.cast::<u32>().add(i * 2 + 1).read() }, 0xaabb_99ff);
+            taken.push(own);
+        }
+        let full = taken[2].between.as_raw();
+        let initial_saved = SCRATCH_SAVED.load(Ordering::Relaxed);
+        assert_eq!(initial_saved, if active { BETWEEN * 2 - 196608 } else { 0 });
+        eprintln!("small copy scratch={active}, allocation-info total={total}, nominal bytes saved={initial_saved}");
+        // Put the full descriptor-capable buffer below two short ones. Pick a
+        // fitting buffer without growing another, then grow both short ones.
+        let n = taken.len();
+        if active { taken.swap(0, n - 1); }
+        for own in taken {
+            Taken { aside: Mutex::new(None), own, steps: Default::default(), copied: Vec::new(), slots: None, placed_wait: Vec::new() }.landed();
+        }
+        let held = host.own_list(BETWEEN).unwrap();
+        assert_eq!(held.between.as_raw(), full);
+        assert_eq!(SCRATCH_SAVED.load(Ordering::Relaxed), initial_saved);
+        let a = host.own_list(BETWEEN).unwrap();
+        let b = host.own_list(BETWEEN).unwrap();
+        assert_eq!(a.capacity, BETWEEN);
+        assert_eq!(b.capacity, BETWEEN);
+        assert_eq!(SCRATCH_SAVED.load(Ordering::Relaxed), 0);
+        for own in [held, a, b] { own.list.close(); }
+        assert_eq!(host.log_messages(), None);
+    }
+
     /// Reads are all before writes, between two buffers and within one, and
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
@@ -2033,7 +2194,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
@@ -2070,7 +2231,7 @@ mod tests {
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
         POOL.lock().unwrap().push(own);
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         own.list.close();
     }
 
@@ -2091,7 +2252,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         // From `a` to `b`, and a level behind it of what it wrote.
         let levels = vec![
             (vec![(a.clone(), 33, 0, 100)], vec![(b.clone(), 77, 0, 100)]),
@@ -2248,6 +2409,11 @@ mod tests {
         assert_eq!(host.log_messages(), None);
         let done = DONE[1].load(Ordering::Relaxed) - before;
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
+        if small_copy_scratch() {
+            let saved = SCRATCH_SAVED.load(Ordering::Relaxed);
+            eprintln!("live card-copy scratch requested {saved} fewer bytes at settlement");
+            assert!(saved > 0, "the in-flight case must actually use a short buffer");
+        }
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
     }

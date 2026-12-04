@@ -37,7 +37,9 @@ float4 ps(V v) : SV_Target {
 
 /// Moved unchanged from `ambient.rs` (used there under its old name).
 pub(crate) const AMBIENT: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+// (t0 is volatile: the radiance and air programs never read it, and are
+// given the image's unordered view there; a static range may not hold one.)
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -51,6 +53,9 @@ cbuffer Set : register(b0) {
     // The room's floor (`VICTORY_AMBIENT_FLOOR=<share>[,<least>]`): the least light in a close
     // view, and its share (0: off).
     float floor_least; float floor_share;
+    // `VICTORY_REFLECT_MOST`: the most a reflection kept by the title's history update may be, as
+    // a multiple of the light around.
+    float reflect_most;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -284,8 +289,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(GUARD)
+// R9G9B9E5 kept in 32-bit integers (the light and the reflections).
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -298,6 +303,30 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef GUARD
+RWTexture2D<uint> history : register(u0);
+// After ProjectLeonida/mandy ce55bf1c0 (`guard_reflect`): a reflection no brighter than
+// `reflect_most` times the room's light, and a colour more than twice as strong in one channel as
+// its grey pulled towards that grey (nothing lit by the scene does that; a miss's sky or a stale
+// history does).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = unpack(history[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float cap = reflect_most * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    history[at.xy] = pack(c);
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 // The depth kept for the reflections' stand-in. The title's miss program runs
 // while the frame's depth is still being drawn: where geometry drawn later
 // covers a bright background, the depth read then says sky, the estimate
@@ -1096,7 +1125,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The ambient passes: the `#define` that selects a pass's part of [`AMBIENT`], and its entry.
 #[allow(dead_code)]
-pub(crate) const AMBIENT_PASSES: [(&str, &str); 9] = [
+pub(crate) const AMBIENT_PASSES: [(&str, &str); 10] = [
     ("KEEP", "keep"),
     ("KEEP", "mean"),
     ("PLACE", "place"),
@@ -1105,6 +1134,7 @@ pub(crate) const AMBIENT_PASSES: [(&str, &str); 9] = [
     ("RAISE", "raise"),
     ("AIR", "clear_air"),
     ("REFLECT", "reflect_light"),
+    ("GUARD", "guard_reflect"),
     ("RAISE", "keep_depth"),
 ];
 

@@ -54,6 +54,8 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
+    /// A compute pipeline, asked for by dispatches ([`Queue::dispatches`]).
+    dispatch: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// A program of the faces' blend-shape map (the title profile's `face_shapes`): the title
@@ -229,8 +231,10 @@ impl Pending {
             || scene_input;
         let key = key.finalize().to_hex()[..32].to_owned();
         let left_out = left_out(&shaders).or_else(|| super::library::bad(&key).then_some("named in warm-bad.txt, left out"));
+        let dispatch = graphics.is_none() && !shaders.is_empty();
         Pending {
             screen,
+            dispatch,
             scene_input,
             face_shapes,
             left_out,
@@ -789,6 +793,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     frame_total::give_back(frame, left, waited);
     wait_stats::waited(waited, ran_out);
+    crate::host::slow::pipeline_waited(waited);
     crate::list::thin::waited(waited.as_micros() as u64);
     if compute && waited > Duration::from_millis(100) {
         tracing::info!(
@@ -866,6 +871,12 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// Requested compute pipelines: after the passes over the screen and before the other
+    /// requested ones, while dispatches wait for theirs ([`compute_budget`]). A dropped draw is
+    /// drawn again next frame and a dropped dispatch may not be, and the thread that dispatches
+    /// stands still meanwhile. Not taken by the screen's own workers. From Ruben-GTA-VI
+    /// a215473c41 (Ruben).
+    dispatches: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -876,6 +887,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            dispatches: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
@@ -894,6 +906,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.dispatch && !compute_budget().is_zero() {
+            self.dispatches.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -906,7 +920,7 @@ impl Queue {
 
     /// Moves `p` to the front of the list it waits in; whether it moved.
     fn hurry(&mut self, p: &Pending) -> bool {
-        for list in [&mut self.screen, &mut self.requested] {
+        for list in [&mut self.screen, &mut self.dispatches, &mut self.requested] {
             if let Some(at) = list.iter().position(|q| std::ptr::eq(Arc::as_ptr(q), p)) {
                 if at == 0 {
                     return false;
@@ -927,7 +941,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.dispatches.pop_front().or_else(|| self.requested.pop_front()).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -1323,5 +1337,26 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// Requested compute pipelines go before the other requested ones, after the passes over the
+    /// screen, and not to the screen's own workers.
+    #[test]
+    fn pipelines_dispatches_wait_for_go_before_draws() {
+        let of = |screen, dispatch| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            p.dispatch = dispatch;
+            Arc::new(p)
+        };
+        let (draw, compute, screen) = (of(false, false), of(false, true), of(true, false));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&draw, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&compute, REQUESTED, false), Some(true));
+        assert!(queue.pop(true, 1).is_none());
+        assert_eq!(queue.push_as(&screen, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &compute));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &draw));
     }
 }

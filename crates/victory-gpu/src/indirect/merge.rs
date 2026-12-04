@@ -221,23 +221,47 @@ impl Held {
     }
 }
 
-/// Of indirect executions run, by [`Verdict`], then those joined.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+// Command lists may be recorded on different threads. Keep the counters
+// of those lists in different cache lines and fold them at the frame line.
+const COUNT_SHARDS: usize = 16;
+const COUNT_SLOTS: usize = 12;
 const JOINED: usize = 11;
+
+#[repr(align(128))]
+struct Counters([AtomicU64; COUNT_SLOTS]);
+
+static COUNTS: [Counters; COUNT_SHARDS] =
+    [const { Counters([const { AtomicU64::new(0) }; COUNT_SLOTS]) }; COUNT_SHARDS];
 
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
-pub(crate) fn count(verdict: Verdict, joined: bool) {
-    COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
+pub(crate) fn count(list: usize, verdict: Verdict, joined: bool) {
+    // Mix the address above the alignment bits into a bank index.
+    let mixed = ((list >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let shard = (mixed >> (u64::BITS - COUNT_SHARDS.ilog2())) as usize;
+    let counters = &COUNTS[shard].0;
+    counters[verdict as usize].fetch_add(1, Ordering::Relaxed);
     if joined {
-        COUNTS[JOINED].fetch_add(1, Ordering::Relaxed);
+        counters[JOINED].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn take_counts() -> [u64; COUNT_SLOTS] {
+    let mut total = [0u64; COUNT_SLOTS];
+    for counters in &COUNTS {
+        for (slot, counter) in total.iter_mut().zip(&counters.0) {
+            if counter.load(Ordering::Relaxed) != 0 {
+                *slot = slot.wrapping_add(counter.swap(0, Ordering::Relaxed));
+            }
+        }
+    }
+    total
 }
 
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
-        std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        take_counts().map(|count| count as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
     if all == 0.0 {
         return;

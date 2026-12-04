@@ -139,6 +139,7 @@ A role names what the engine does with a shader, never what the title calls it. 
 | `interface_composite` | hash | takes the picture before the pipeline that holds every shader of the role as the scene without the interface (frame generation) |
 | `scene_input` | hash | makes its pipeline at creation, before the first frame needs it |
 | `face_shapes` | hash | gives it the blend-shape map made at creation, and makes its pipeline once at its first use |
+| `static_samplers_linear` | hash | makes the immediate samplers of these pixel programs filter linearly (`VICTORY_STATIC_SAMPLERS_LINEAR=profile`) |
 | `leave_out` | hash | does not run it (`VICTORY_LEAVE_OUT` adds hashes; `VICTORY_LEAVE_OUT_PROFILE=0` runs the role's shaders) |
 | `lds_unbounded` | hash | translates it without the shared-memory bounds checks (`VICTORY_LDS_UNBOUNDED=0`: bounded like every other) |
 | `rt_resolve` | name | leaves it out of cold pipeline making while ray tracing is skipped |

@@ -203,6 +203,45 @@ pub(crate) fn system_memory() -> Option<[u64; 4]> {
     Some([m.ullTotalPhys, m.ullAvailPhys, m.ullTotalPageFile, m.ullAvailPageFile])
 }
 
+/// One address for every `step` bytes of `[at, at + len)` (at least one), each with the bytes
+/// it stands for.
+pub(crate) fn samples(at: usize, len: u64, step: u64) -> impl Iterator<Item = (usize, u64)> {
+    (0..len.div_ceil(step)).map(move |i| (at + (i * step) as usize, step.min(len - i * step)))
+}
+
+/// Of the bytes `samples` stand for, those whose sampled page is in this process's working set:
+/// an access to any other page faults (from the standby list, or read from disk). `None`: the
+/// system would not say.
+pub(crate) fn resident_bytes(samples: &[(usize, u64)]) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut held = 0;
+    // In pieces: one call of a great many addresses holds up memory calls for its length.
+    for part in samples.chunks(4096) {
+        let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = part
+            .iter()
+            // SAFETY: plain data; the address is only asked about, never read.
+            .map(|&(at, _)| unsafe {
+                let mut page: PSAPI_WORKING_SET_EX_INFORMATION = std::mem::zeroed();
+                page.VirtualAddress = at as *mut _;
+                page
+            })
+            .collect();
+        let bytes = u32::try_from(size_of_val(pages.as_slice())).ok()?;
+        // SAFETY: an array of that many bytes, our own process.
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) } == 0 {
+            return None;
+        }
+        for (page, &(_, stands_for)) in pages.iter().zip(part) {
+            // SAFETY: the bit field the call filled in; bit 0 says the page is valid.
+            if unsafe { page.VirtualAttributes.Flags } & 1 != 0 {
+                held += stands_for;
+            }
+        }
+    }
+    Some(held)
+}
+
 /// With `VICTORY_MEMORY_MAP=1`: what the process has committed by kind, from a walk of its
 /// address space on a thread of its own, logged with every line of the PC's memory (once a
 /// minute). The kinds tell the title's own memory from the host's: the title's heaps and
@@ -217,8 +256,15 @@ pub(crate) fn memory_map_line() {
     }
     let spawned = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
         let started = std::time::Instant::now();
-        let (regions, committed, sizes) = memory_map();
-        let text: Vec<String> = MAP_KINDS.iter().zip(committed).map(|(kind, bytes)| format!("{kind} {} MB", bytes / MIB)).collect();
+        let (regions, committed, sizes, samples) = memory_map();
+        let text: Vec<String> = MAP_KINDS
+            .iter()
+            .zip(committed.iter().zip(&samples))
+            .map(|(kind, (bytes, samples))| match resident_bytes(samples) {
+                Some(held) => format!("{kind} {} MB ({} in the working set)", bytes / MIB, held / MIB),
+                None => format!("{kind} {} MB", bytes / MIB),
+            })
+            .collect();
         tracing::info!(
             "memory map ({regions} regions, {} ms; VICTORY_MEMORY_MAP=1): committed: {}",
             started.elapsed().as_millis(),
@@ -252,11 +298,14 @@ type Sizes = Vec<(usize, u64, u64)>;
 
 /// Regions walked, the committed bytes of each of [`MAP_KINDS`], and for the host's private
 /// kinds (write-combined, large, other) their allocations by size ([`largest_sums`]).
-fn memory_map() -> (usize, [u64; 7], Vec<(usize, Sizes)>) {
+/// Also, for each kind, one address of every MiB committed in it ([`samples`]).
+#[allow(clippy::type_complexity)]
+fn memory_map() -> (usize, [u64; 7], Vec<(usize, Sizes)>, [Vec<(usize, u64)>; 7]) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
     };
     let mut committed = [0u64; 7];
+    let mut sampled: [Vec<(usize, u64)>; 7] = Default::default();
     // Of the host's private kinds: each allocation's kind, whole size and committed bytes.
     let mut allocations: std::collections::HashMap<usize, (usize, usize, u64)> = std::collections::HashMap::new();
     let mut regions = 0usize;
@@ -280,6 +329,7 @@ fn memory_map() -> (usize, [u64; 7], Vec<(usize, Sizes)>) {
         if m.State == MEM_COMMIT {
             let kind = map_kind(m.AllocationBase as usize, m.RegionSize, m.Type == MEM_IMAGE, m.Type == MEM_MAPPED, m.Protect & PAGE_WRITECOMBINE != 0);
             committed[kind] += m.RegionSize as u64;
+            sampled[kind].extend(samples(m.BaseAddress as usize, m.RegionSize as u64, MIB));
             if (2..=4).contains(&kind) {
                 let a = allocations.entry(m.AllocationBase as usize).or_insert((kind, 0, 0));
                 a.1 += m.RegionSize;
@@ -293,7 +343,7 @@ fn memory_map() -> (usize, [u64; 7], Vec<(usize, Sizes)>) {
         at = next;
     }
     let sizes = (2..=4).map(|kind| (kind, largest_sums(allocations.values().filter(|a| a.0 == kind).map(|a| (a.1, a.2))))).collect();
-    (regions, committed, sizes)
+    (regions, committed, sizes, sampled)
 }
 
 /// Allocations (whole size, committed bytes) summed by size: the eight sizes that hold the most.
@@ -608,6 +658,28 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 
 #[cfg(test)]
 mod tests {
+    /// Pages written are in the working set; unlocking them takes them out of it.
+    #[test]
+    fn pages_taken_out_of_the_working_set_are_not_counted_as_held() {
+        use windows_sys::Win32::System::Memory as mem;
+        const LEN: usize = 8 << 20;
+        // SAFETY: a plain allocation of our own, freed below.
+        let at = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let samples: Vec<_> = super::samples(at as usize, LEN as u64, 1 << 20).collect();
+        assert_eq!((samples.len(), samples.iter().map(|s| s.1).sum::<u64>()), (8, LEN as u64));
+        // (The last sample stands for what is left.)
+        assert_eq!(super::samples(0, 3, 2).collect::<Vec<_>>(), vec![(0, 2), (2, 1)]);
+        // SAFETY: the whole allocation.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 1, LEN) };
+        assert_eq!(super::resident_bytes(&samples), Some(LEN as u64));
+        // SAFETY: our allocation: not locked, so this takes its pages out of the working set.
+        unsafe { mem::VirtualUnlock(at, LEN) };
+        assert!(super::resident_bytes(&samples).is_some_and(|held| held < LEN as u64 / 2));
+        // SAFETY: allocated above, no longer used.
+        unsafe { mem::VirtualFree(at, 0, mem::MEM_RELEASE) };
+    }
+
     /// Allocations are summed by their size, the sizes that hold the most first.
     #[test]
     fn allocations_are_summed_by_size_largest_first() {

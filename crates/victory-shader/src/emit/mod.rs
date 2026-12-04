@@ -95,6 +95,8 @@ pub mod host;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
+mod paired_tests;
+#[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
 mod sampler;
@@ -307,14 +309,42 @@ pub fn meet_sites() -> [u32; 3] {
     lower::meet_sites()
 }
 
-/// Whether, without a title profile, every wave64 compute program stuck on a host of 32-lane
-/// waves is tried in the wave-wide form ([`widen`]) before it is refused
-/// (`VICTORY_WAVE_WIDE_GENERIC=1`; off: that form puts group barriers inside branches, and
-/// it has been tested for lost devices only on the programs a profile names). Part of the
+/// Whether every wave64 compute program stuck on a host of 32-lane waves (except any digests
+/// listed in `VICTORY_WAVE_WIDE_SKIP`) is tried in the wave-wide form ([`widen`]) before the
+/// approximate local waves (`VICTORY_WAVE_WIDE_GENERIC=1`; off by default so title-specific
+/// exclusions live in the external title profile or `VICTORY_WAVE_WIDE_SKIP`). Part of the
 /// translation: the shader cache keys on it.
 pub fn wave_wide_generic() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_GENERIC.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_GENERIC").is_some_and(|v| v == "1"))
+}
+
+/// Optional comma-separated 32-hex container digests excluded from generic wave-wide lowering
+/// (`VICTORY_WAVE_WIDE_SKIP=<hex,hex,...>`). Kept out of source code per `docs/asset-policy.md`.
+fn wave_wide_skip() -> &'static [[u8; 16]] {
+    static SKIP: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        let Ok(raw) = std::env::var("VICTORY_WAVE_WIDE_SKIP") else {
+            return Vec::new();
+        };
+        raw.split([',', ';', ' '])
+            .filter_map(|tok| {
+                let s = tok.trim().strip_prefix("0x").unwrap_or(tok.trim());
+                if s.len() != 32 {
+                    return None;
+                }
+                let mut out = [0u8; 16];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+                }
+                Some(out)
+            })
+            .collect()
+    })
 }
 
 /// Whether the programs of the title profile's `wave_wide_refused` role take the wave-wide form on a
@@ -504,6 +534,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(paired_lanes() as u8);
     out
 }
 
@@ -557,6 +588,69 @@ pub(crate) fn note(f: impl FnOnce(&mut Notes)) {
 /// on its own list of switches adds, so that no switch the translator reads is left out of it.
 pub fn switch_names() -> impl Iterator<Item = &'static str> {
     env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
+}
+
+/// When a console wave64 compute program on a host of 32-lane waves is tried in the paired form
+/// (`lower::with_paired_lanes`, `paired.rs`: one host wave of 32 threads for each console wave of
+/// 64, each thread two console lanes, every per-lane branch taken by the whole wave). Its
+/// wave-wide values are the host wave's own, so it needs none of the exchanges through LDS of the
+/// wave-wide form ([`widen`]), whose two group barriers per exchange cost one water program 76-80 ms
+/// of an RTX 4060 Ti's frame (mandy).
+/// `VICTORY_PAIRED_LANES`:
+/// - unset or `1`: right before the wave-wide form, for any console wave64 compute program
+///   every earlier form refused (and earlier when the wave-wide form is asked for by
+///   `VICTORY_WAVE_WIDE=1` or the profile). No program another form takes changes.
+/// - `exact`: also before anything approximate. Once the forms that are exact without a group
+///   barrier have refused a program (as it is, without its early-outs or skips, each host wave
+///   on its own where that is the allocation idiom), the paired form is tried, before the exact
+///   forms that cost group barriers and before each half-wave is given results of its own
+///   (`local waves (APPROXIMATE)`: a tile-wide result becomes two half-tile ones).
+/// - `first`: first of all the forms for every console wave64 compute program that does not
+///   translate as it is (for trying it on programs another form takes).
+/// - `0`: never.
+///
+/// Part of the translation: the shader cache keys on it ([`translation_fingerprint`], and
+/// `victory-gpu`'s `shader_cache`).
+/// After ProjectLeonida/mandy 8d300d783 and 1411b6ca3 (NotRexed, `LEONIDA_PAIRED_LANES`), from
+/// TaynanGT/Vice-Tay 5e588e8 (GPL-3.0), whose `VICTORY_WAVE_PAIRS_ONLY` names programs by hash
+/// instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedLanes {
+    Off = 0,
+    BeforeWide = 1,
+    First = 2,
+    Exact = 3,
+}
+
+/// `VICTORY_PAIRED_LANES` ([`PairedLanes`]), read once.
+pub fn paired_lanes() -> PairedLanes {
+    #[cfg(test)]
+    if let Some(mode) = TEST_PAIRED_LANES.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<PairedLanes> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_paired_lanes(std::env::var("VICTORY_PAIRED_LANES").ok().as_deref()))
+}
+
+/// `VICTORY_PAIRED_LANES`'s value. Pure, for testing.
+fn parse_paired_lanes(value: Option<&str>) -> PairedLanes {
+    match value.map(str::trim) {
+        Some("0") => PairedLanes::Off,
+        Some("first") => PairedLanes::First,
+        Some("exact") => PairedLanes::Exact,
+        _ => PairedLanes::BeforeWide,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wave_wide_generic`], for its thread only.
+    pub(super) static TEST_WIDE_GENERIC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`paired_lanes`], for its thread only.
+    pub(super) static TEST_PAIRED_LANES: std::cell::Cell<Option<PairedLanes>> =
+        const { std::cell::Cell::new(None) };
+    /// How many programs [`paired`] translated on this thread.
+    pub(super) static TEST_PAIRED_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -947,6 +1041,16 @@ pub fn emit(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // The paired form (`paired`): with `VICTORY_PAIRED_LANES=first` before every other form,
+        // else right before the wave-wide one.
+        let pairs = paired_lanes();
+        if pairs == PairedLanes::First {
+            let again = paired(c, native, p, why);
+            report("paired lanes (first)", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1043,8 +1147,9 @@ pub fn emit(
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE)
             || (widened_from_refused() && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE_REFUSED))
-            // Without a profile, behind `VICTORY_WAVE_WIDE_GENERIC=1`: every stuck program.
-            || (wave_wide_generic() && victory_profile::get().is_none());
+            // Opt-in generic wave-wide lowering (`VICTORY_WAVE_WIDE_GENERIC=1`, skipping any
+            // digests named in `VICTORY_WAVE_WIDE_SKIP`).
+            || (wave_wide_generic() && !wave_wide_skip().contains(&c.digest));
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A program of groups of two console waves the profile names for per-wave meets
         // (`meet_lowering`, with `VICTORY_MEET_LOWERING=1`; off by default): its divergent LDS is
@@ -1066,6 +1171,16 @@ pub fn emit(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // `VICTORY_PAIRED_LANES=exact`: the paired form before anything approximate, and
+                // before the exact forms that cost group barriers. Where it refuses, what
+                // follows is unchanged.
+                if pairs == PairedLanes::Exact {
+                    let again = paired(c, native, p, why);
+                    report("paired lanes (before the approximate forms)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1083,6 +1198,14 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
+                // (the paired form first, which has none)
+                if wide_on && pairs == PairedLanes::BeforeWide {
+                    let again = paired(c, native, p, why);
+                    report("paired lanes", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 if wide_on || driver_loop || half_meets {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
@@ -1148,6 +1271,17 @@ pub fn emit(
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
+            }
+        }
+        // Last of all, for a program no form above took: the paired form, which takes it without
+        // the wave-wide form's exchanges (mandy: a family of water programs, and 1-D groups whose
+        // divergent LDS regions the other forms refused). Not where the
+        // wave-wide form was tried first (above, with its own paired attempt).
+        if wide_option.is_none() && !wide_on && !driver_loop && pairs == PairedLanes::BeforeWide {
+            let again = paired(c, native, p, why);
+            report("paired lanes", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
     }
@@ -1313,6 +1447,161 @@ fn widen(
     }
 }
 
+/// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form
+/// (`lower::with_paired_lanes`): one host wave of 32 threads for each console wave of 64, each
+/// thread lowering two console lanes, with every per-lane branch taken by the whole wave
+/// ([`structure::structure_wide`]), so that both lanes of a thread always go the same way and
+/// every lane of the host wave is at every place. Refused for what the form does not take: a
+/// program of the structure builder (spilled; its dispatches are counted in threads), a group
+/// that does not fill its console waves, LDS operations other than dword reads, writes and
+/// order-free atomics, and a group of several console waves whose host waves would have to meet
+/// at a barrier after they went their own ways (a barrier needs every wave of the group). From
+/// TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
+/// fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2), by way of
+/// ProjectLeonida/mandy 8d300d783 (NotRexed).
+///
+/// A group of several console waves takes it too where they meet only at barriers each wave
+/// passes once whichever way it goes ([`barriers_on_every_way`]): a heap defragmenter's
+/// relocations (mandy 0bc6e21a1, after voidopcode/vilocity add4873).
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let no = |what: &'static str| {
+        if why {
+            eprintln!("WAVE64-PAIRED not tried: {what}");
+        }
+        Err(ShaderError::Unsupported { offset: 0, what })
+    };
+    if !(native.wave64 && lower::host_max_wave() == 32) {
+        return no("the paired form outside a console wave64 program on 32-lane host waves");
+    }
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return no("the paired form outside compute");
+    };
+    // (mandy takes spilled programs too, with the threads past the dispatch's count kept for the
+    // barriers, `partial_active`: not ported)
+    if crate::spill::is_spilled(native) {
+        return no("the paired form for a spilled program");
+    }
+    // Both halves live at once, so the host registers are twice the console's: past 120 of the
+    // console's 128 the program would not fit the card's 255 and spill (the widened form is
+    // exact and keeps the registers).
+    if native.vgprs > 120 {
+        return no("the paired form would exceed 255 host VGPRs");
+    }
+    let threads = cs.threads.iter().product::<u32>();
+    if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
+        return no("the paired form in a thread group that does not fill its console waves");
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return no("the paired form with a loop back to the entry");
+    }
+    let lds = cs.lds_bytes();
+    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
+        return no("the paired form past the group's 32 KiB of shared memory");
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    let unsupported = |i: &&ir::Inst| lower::accesses_lds(i) && !lower::supports_paired_lds(i.name());
+    if accesses_lds && (lds == 0 || insts().any(|i| unsupported(&i))) {
+        return no("an LDS operation the paired form does not take");
+    }
+    let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
+    // (host waves of one group that went their own ways cannot meet again at a barrier, unless
+    // every barrier is one each wave passes once, [`barriers_on_every_way`]; and without the
+    // wait for the group, `VICTORY_GROUP_SYNC=0`, nothing orders the lanes' LDS)
+    let several = threads > 64;
+    if several && p.blocks.len() > 1 && waits && !barriers_on_every_way(p) || group_sync() == 0 && (several || waits) {
+        return no("the paired form where host waves would have to meet");
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_paired_lanes(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    if why {
+        match &r {
+            Ok((_, wave)) => {
+                eprintln!("WAVE64-PAIRED {} branches taken wave-wide: wave {wave:?}", wide.len())
+            }
+            Err(e) => eprintln!("WAVE64-PAIRED refused: {e}"),
+        }
+    }
+    #[cfg(test)]
+    if matches!(r, Ok((_, Some(32)))) {
+        TEST_PAIRED_TAKEN.set(TEST_PAIRED_TAKEN.get() + 1);
+    }
+    r
+}
+
+/// Whether every console wave of a group meets the others at the same `s_barrier`s, each once,
+/// whichever way it goes between them: the program has a barrier and no indirect exit, and each
+/// block holding one lies on every way from the entry to every end (it dominates each reachable
+/// end) and in no loop. The paired form's host waves, one per console wave, then meet there as
+/// the console's waves do, though each walks its own loops between them (a heap defragmenter's
+/// relocations). After voidopcode/vilocity add4873 (GPL-3.0-or-later), by
+/// way of ProjectLeonida/mandy 0bc6e21a1 (NotRexed).
+fn barriers_on_every_way(p: &ir::Program) -> bool {
+    let n = p.blocks.len();
+    let barriers: Vec<usize> =
+        (0..n).filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")).collect();
+    if barriers.is_empty() || p.blocks.iter().any(|b| matches!(b.exit, ir::Exit::Indirect)) {
+        return false;
+    }
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    let idom = ir::idoms(&p.blocks, &order, &index);
+    // (`a` on every way from the entry to `b`)
+    let dominates = |a: usize, mut b: usize| loop {
+        if b == a {
+            return true;
+        }
+        if b == usize::MAX || idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
+    // (in a loop: reached again from its own successors)
+    let looped = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[x], true) {
+                stack.extend(p.blocks[x].exit.successors());
+            }
+        }
+        false
+    };
+    let ends: Vec<usize> =
+        (0..n).filter(|&b| matches!(p.blocks[b].exit, ir::Exit::End) && index[b] != usize::MAX).collect();
+    !ends.is_empty() && barriers.iter().all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
+}
+
 /// The translated program, and the wave size it requires of the host.
 /// Which programs get the branches that close or leave their loops taken by each host wave
 /// together where cross-lane code depends on the wave ([`emit_program`]):
@@ -1460,10 +1749,21 @@ fn emit_program_plain_pruned(
         };
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
-        && let Some(psv) = c.part(FourCC::PSV0)
-    {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        match native.stage {
+            HwStage::Vs => vertex_output_interpolation(psv.data, &mut outputs)?,
+            // A mesh program's outputs and a pixel program's inputs have
+            // their declared modes there too: a float beside an integer or
+            // beside SV_IsFrontFace is constant. Taken for perspective, as
+            // above, the row mixed two modes, which the validator refuses
+            // (45 of the title's programs, every such row declared constant),
+            // and the value was interpolated where the title does not.
+            HwStage::Ms => declared_interpolation(psv.data, &mut outputs, PSV_MESH, false)?,
+            // (Of a pixel input only "constant" is taken: the reads say
+            // which of the other modes it is.)
+            HwStage::Ps => declared_interpolation(psv.data, &mut inputs, PSV_PIXEL, true)?,
+            _ => {}
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1558,8 +1858,25 @@ fn emit_program_plain_pruned(
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
 fn vertex_output_interpolation(
-    mut data: &[u8],
+    data: &[u8],
     outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    declared_interpolation(data, outputs, PSV_VERTEX, false)
+}
+
+/// Stage numbers of a `PSV0` part's runtime info.
+const PSV_PIXEL: u8 = 0;
+const PSV_VERTEX: u8 = 1;
+const PSV_MESH: u8 = 13;
+
+/// The interpolation modes a `PSV0` part declares for `elements`: the inputs
+/// of a pixel program's, the outputs of a vertex or mesh program's. With
+/// `constants`, only the elements it declares constant.
+fn declared_interpolation(
+    mut data: &[u8],
+    elements: &mut [container::SigElement],
+    stage: u8,
+    constants: bool,
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
         ShaderError::Malformed("truncated vertex pipeline validation data");
@@ -1575,7 +1892,9 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    // The records list the inputs, then the outputs.
+    let inputs = stage == PSV_PIXEL;
+    if info.len() < 36 || info[24] != stage || info[if inputs { 28 } else { 29 }] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1592,18 +1911,23 @@ fn vertex_output_interpolation(
         return Err(TRUNCATED);
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
-    let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let records = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    let n_in = usize::from(info[28]);
+    let (skip, taken) = if inputs { (0, n_in) } else { (n_in, usize::from(info[29])) };
+    for record in records.chunks_exact(stride).skip(skip).take(taken) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
+        }
+        if constants && record[13] != 1 {
+            continue;
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for output in elements.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)

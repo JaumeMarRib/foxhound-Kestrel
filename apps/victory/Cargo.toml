@@ -31,6 +31,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# Only for a profile-guided build's first step (`-Cprofile-generate`): the
+# profile is written while the title runs (see `main.rs`).
+pgo-gen = []
 
 [lints]
 workspace = true

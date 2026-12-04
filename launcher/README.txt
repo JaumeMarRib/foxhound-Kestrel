@@ -1,5 +1,5 @@
-Foxhound (pre-release)
-======================
+foxhound-Kestrel (fork of foxhound v0.8.3.5)
+====================================
 
 A compatibility layer that runs Xbox Series (GDK) executables on Windows.
 It has been developed and tested against one title so far; other programs
@@ -30,9 +30,9 @@ What you need
 
 Start
 -----
-1. Unpack the whole .zip into one folder. Keep Foxhound.exe and victory.exe
+1. Unpack the whole .zip into one folder. Keep foxhound-Kestrel.exe and victory.exe
    together.
-2. Start Foxhound.exe. Windows may warn about an unknown publisher (the
+2. Start foxhound-Kestrel.exe. Windows may warn about an unknown publisher (the
    programs are not signed): "More info" > "Run anyway". You can build both
    programs yourself from the source instead (see the repository's README).
 3. The window has three steps; the one to do next is shown in orange.
@@ -43,15 +43,15 @@ Start
                       "Preset" switches between Recommended, Best
                       performance, Balanced and Best quality; "All
                       settings..." has every option.
-   A shortcut "Foxhound" is put on the desktop on the first start.
+   A shortcut "foxhound-Kestrel" is put on the desktop on the first start.
 4. Under the settings, one line says what the next run will be (output,
    upscaler, frame generation, frame rate). An orange "Not applied now" line
    names any choice that cannot apply yet, and why.
 5. Press Play. If a choice cannot apply, Play says so first and offers to load
    the title profile, to play without those choices, or to go back.
 6. "Getting ready": the game's shaders are translated (a few minutes, once
-   per version of Foxhound and of the title profile) and the pipelines earlier
-   runs used are compiled (seconds; minutes after an update of Foxhound or of
+   per version of foxhound-Kestrel and of the title profile) and the pipelines earlier
+   runs used are compiled (seconds; minutes after an update of foxhound-Kestrel or of
    the graphics driver). The 0.8.3.5 title profile lists the game's pipelines:
    the first time, all of them are compiled before the game starts (many
    minutes, once; those the game draws first come first). Let it finish.
@@ -64,17 +64,17 @@ Start
 
 The title profile
 -----------------
-Two files, supplied separately from Foxhound: profile.toml and
-bcpack-tables.bin. They tell Foxhound where the game sets its output size,
+Two files, supplied separately from foxhound-Kestrel: profile.toml and
+bcpack-tables.bin. They tell foxhound-Kestrel where the game sets its output size,
 upscaler and frame rate, which of its shaders need fixes, and how to unpack
 its BCPack textures.
 
 Use them in one of these ways:
-- Put both files beside Foxhound.exe (or in a folder inside it, or beside
-  the game's .exe), then press Play or restart Foxhound.
+- Put both files beside foxhound-Kestrel.exe (or in a folder inside it, or beside
+  the game's .exe), then press Play or restart foxhound-Kestrel.
 - Or press "Load title profile..." and choose profile.toml (keep
   bcpack-tables.bin beside it). They are checked against your game and
-  copied to %LOCALAPPDATA%\foxhound\profiles. A copy loaded this way wins
+  copied to %LOCALAPPDATA%\foxhound-kestrel\profiles. A copy loaded this way wins
   over copies elsewhere.
 - A profile*.toml in your Downloads folder or on the desktop is found and
   offered ("Install found profile"). Renamed copies such as
@@ -190,9 +190,9 @@ On screen and diagnostics
                       profile's state is written either way.
 Folders
   Streamline SDK      the unpacked Streamline SDK, for DLSS. A folder named
-                      streamline beside Foxhound.exe is found.
+                      streamline beside foxhound-Kestrel.exe is found.
   FidelityFX SDK      the unpacked FidelityFX SDK, for FSR. A folder named
-                      fidelityfx beside Foxhound.exe is found. FSR upscaling
+                      fidelityfx beside foxhound-Kestrel.exe is found. FSR upscaling
                       needs amd_fidelityfx_upscaler_dx12.dll; FSR frame
                       generation needs amd_fidelityfx_loader_dx12.dll and
                       amd_fidelityfx_framegeneration_dx12.dll.
@@ -200,7 +200,7 @@ Folders
                       (several GB). Choose another drive if C: is short of
                       room. "Caches..." lists what each choice removes, then
                       asks: "Clear old builds" (the translated shaders of
-                      other Foxhound versions), "Prepare again" (this
+                      other foxhound-Kestrel versions), "Prepare again" (this
                       version's translated shaders and compiled pipelines:
                       the next Play makes them again) or "Start fresh"
                       (also the list of pipelines and the patched copies:
@@ -223,18 +223,18 @@ stick press, arrow keys = d-pad.
 
 Where things are
 ----------------
-Settings   %LOCALAPPDATA%\foxhound\launcher.ini (an older Foxhound can still
+Settings   %LOCALAPPDATA%\foxhound-kestrel\launcher.ini (an older foxhound-Kestrel can still
            read it)
-Profiles   %LOCALAPPDATA%\foxhound\profiles   (copies made by "Load title
+Profiles   %LOCALAPPDATA%\foxhound-kestrel\profiles   (copies made by "Load title
            profile...")
-Logs       %LOCALAPPDATA%\foxhound\logs   (the "Logs" button; attach the
+Logs       %LOCALAPPDATA%\foxhound-kestrel\logs   (the "Logs" button; attach the
            newest foxhound-<date>-<time>.log to a bug report: its first line
            says which settings applied and which did not)
 Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
 Saves      %LOCALAPPDATA%\victory\data
 Mods       %LOCALAPPDATA%\victory\mods    (every .dll there is loaded; only
            ones you trust; remove them before reporting a problem)
-Controls   %LOCALAPPDATA%\foxhound\controls.txt
+Controls   %LOCALAPPDATA%\foxhound-kestrel\controls.txt
 
 Troubleshooting and known problems: the repository's README and the release
 notes.

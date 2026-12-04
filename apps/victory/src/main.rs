@@ -319,6 +319,7 @@ fn main() -> Result<()> {
         } => {
             victory_hle::runtime::set_title_args(title_args);
             load_mods();
+            write_profile_now_and_then();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -389,14 +390,46 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// Loads every DLL of `%LOCALAPPDATA%\victory\mods`, by name, before the title runs: a mod's own
-/// way in, with no system DLL impersonated and nothing injected from outside. Each is named
-/// whether it loaded or not, and one that does not load costs the run nothing.
+/// Profile-guided builds (`-Cprofile-generate` with the `pgo-gen` feature): the counters are
+/// written out every half minute, as a run is ended by ending the process, which skips the
+/// profile runtime's own write at exit. Name the file without `%m` (`LLVM_PROFILE_FILE`), or each
+/// write adds to the one before.
+#[cfg(feature = "pgo-gen")]
+fn write_profile_now_and_then() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let spawned = std::thread::Builder::new().name("victory-pgo".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: the profile runtime's own entry, linked in by -Cprofile-generate.
+            let code = unsafe { __llvm_profile_write_file() };
+            if code != 0 {
+                eprintln!("the profile could not be written ({code})");
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("no thread to write the profile: {e}");
+    }
+}
+
+#[cfg(not(feature = "pgo-gen"))]
+fn write_profile_now_and_then() {}
+
+/// With `VICTORY_MODS=1`, loads every DLL of `%LOCALAPPDATA%\victory\mods`, by name, before the
+/// title runs: a mod's own way in, with no system DLL impersonated and nothing injected from
+/// outside. Each is named whether it loaded or not, and one that does not load costs the run
+/// nothing. Off unless asked for: any program can write into that folder, and what is loaded runs
+/// with the game's access.
 #[cfg(windows)]
 fn load_mods() {
     use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+    }
+    if std::env::var_os("VICTORY_MODS").is_none_or(|v| v != "1") {
+        return;
     }
     let Some(dir) = std::env::var_os("LOCALAPPDATA")
         .map(|d| std::path::PathBuf::from(d).join("victory").join("mods"))

@@ -123,6 +123,7 @@ fn presenter(jobs: std::sync::mpsc::Receiver<Job>) {
 /// The Present call with frame generation's timing and closing markers.
 pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenting: Option<crate::streamline::Presenting>) {
     let called = crate::streamline::present_called(&presenting);
+    let began = std::time::Instant::now();
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
     unsafe {
         let shown = swap_chain.Present(0, if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
@@ -145,8 +146,29 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
             });
         }
     }
+    took(began.elapsed());
     crate::streamline::present_returned(called);
     crate::streamline::present_ends(presenting);
+}
+
+/// How long the host's Present calls took, said every 600 of them: a call that waits for the card
+/// to finish the frame (a driver's profile for the program's name can ask for that) shows here.
+fn took(for_: std::time::Duration) {
+    use std::sync::atomic::AtomicU64;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static SUM: AtomicU64 = AtomicU64::new(0);
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    let us = for_.as_micros() as u64;
+    SUM.fetch_add(us, Ordering::Relaxed);
+    MOST.fetch_max(us, Ordering::Relaxed);
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 600 == 599 {
+        let (sum, most) = (SUM.swap(0, Ordering::Relaxed), MOST.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "the host's Present over the last 600 calls: {:.2} ms on average, the longest {:.2} ms",
+            sum as f64 / 600_000.0,
+            most as f64 / 1000.0
+        );
+    }
 }
 
 /// What Present answered, said when it changes (the first 64 times): its status codes are

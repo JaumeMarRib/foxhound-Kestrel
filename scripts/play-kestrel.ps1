@@ -1,16 +1,16 @@
-﻿# Starts a program on foxhound with the settings tested on a 12 GB RTX card (Series X profile,
+﻿# Starts a program on foxhound-Kestrel with the settings tested on a 12 GB RTX card (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
-#   .\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyCopy'
-#   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the program's own upscaling, no DLSS
-#   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
-#   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
-#   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
-#   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
-#   .\scripts\play-foxhound.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
-#   .\scripts\play-foxhound.ps1 -Exe ... -NoPrepare           start at once (the run compiles what is missing: stutter)
+#   .\scripts\play-kestrel.ps1 -Exe 'D:\Games\MyCopy'
+#   .\scripts\play-kestrel.ps1 -Exe ... -Dlss off            the program's own upscaling, no DLSS
+#   .\scripts\play-kestrel.ps1 -Exe ... -Dlss balanced -FrameGen
+#   .\scripts\play-kestrel.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
+#   .\scripts\play-kestrel.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\play-kestrel.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-kestrel.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
+#   .\scripts\play-kestrel.ps1 -Exe ... -NoPrepare           start at once (the run compiles what is missing: stutter)
 #
-# Before the program starts, the launcher translates the program's shaders (a few minutes, once per build of foxhound
+# Before the program starts, the launcher translates the program's shaders (a few minutes, once per build of foxhound-Kestrel
 # and per set of switches) and compiles every pipeline earlier runs asked for (minutes after a new build or driver,
 # seconds otherwise). Both use the very switches of the run: translations made with other switches are not found
 # by the run, which then translates and compiles while you play.
@@ -40,8 +40,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 $settings = @{
     # Submission and copy machinery
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
-    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '4'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
@@ -53,6 +53,13 @@ $settings = @{
     VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
+    # The card's texture blocks mostly free are emptied and their textures made again elsewhere (foxhound PR 556, mandy);
+    # host view slots made from a record the title let go are made null so the card's memory comes back (VRAM at 4K)
+    VICTORY_REPACK = '1'; VICTORY_RELEASE_STALE_SLOTS = '1'
+    # Fills next to each other made as one (mandy #473)
+    VICTORY_MERGE_FILLS = '1'
+    # The copy behind an aliased R9G9B9E5 view goes from texture to texture, not through a buffer (mandy: -2.6 ms a frame)
+    VICTORY_ALIAS_DIRECT = '1'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13)
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
     VICTORY_SUBMIT_SPLIT = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'
@@ -64,11 +71,32 @@ $settings = @{
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+    # Keep the buffer range covered by each host copy up to date as the heap's slots change, instead of making
+    # the spans again from the slots at every pass (After ProjectLeonida/mandy d367675c7: frame median -1.6 ms
+    # standing on an RTX 4060 Ti, about -5 ms walking on an RX 6800).
+    VICTORY_INDEX_HEAP_SPANS = '1'
     # The layer's own threads that a frame waits for run above normal priority (one run each: heavy scene frame time
     # mean 37.2 -> 36.6 ms, worst second 74.8 -> 63.8, median unchanged)
     VICTORY_HELPER_PRIORITY = '1'
     # Light without the program's ray tracing: an estimate of indirect light and of reflections
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # The stand-in's bounds (after ProjectLeonida/mandy's launcher): what the title's own result may keep is 2 times the
+    # estimate, not 4 (a room looked towards a window or the sky went very bright); reflections no brighter than half the
+    # room's light (the sky every missed ray holds made eyes glow white and wooden floors an oily white sheen); the light of
+    # glass, particles and the dust in a room's air no more than 4 times the light around (white specks all over rooms).
+    # The last two follow programs the title profile names (roles ambient.reflect, ambient.alpha) and do nothing without them.
+    VICTORY_AMBIENT_MOST = '2'; VICTORY_REFLECT_MOST = '0.5'; VICTORY_AMBIENT_ALPHA = '4'
+    # A NaN a shader writes is made 0 before the title's blur and upscaler spread it (black blobs on faces and in the air);
+    # an image store keeps its infinity (the water's 'no surface' value). mandy's LEONIDA_NAN_SCRUB.
+    VICTORY_NAN_GUARD = '1'
+    # The immediate samplers of the programs the title profile lists (role static_samplers_linear: the tonemap's) filter
+    # linearly, for the posterized picture (its colour grading tables read unfiltered came out in bands).
+    VICTORY_STATIC_SAMPLERS_LINEAR = 'profile'
+    # With ray tracing off, ray walks end at the root (every ray a miss), and the resolve and ray-activation programs run
+    # on those misses: left out, foliage in shade and blinds showed magenta blocks (mandy, klbf-lab 64ff6a0). The two belong together.
+    # OFF here (user's call, 2026-12-04): they cost ~9 ms a frame on the boat with the walk script (50.5 vs 59.4 ms, one pair
+    # of games). Not looked at in the picture: if the magenta blocks above come back, turn both on again.
+    VICTORY_BVH_MISS = '0'; VICTORY_RT_RESOLVE = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Pipelines the program makes are written down, so `victory warm` can make them ahead
@@ -76,6 +104,28 @@ $settings = @{
     # (KEEP_SHOWN, QUEUE_SNAPSHOT and PRESSURE_RELATIVE are no longer set here: the layer's defaults decide, as for
     # the launcher. 0.8.3 set KEEP_SHOWN=2, QUEUE_SNAPSHOT=1 and, above 16 GB of RAM, PRESSURE_RELATIVE=1 together
     # with 24 ms texture passes; the gain was measured for the four together, never one by one.)
+    # A title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it touches
+    # (host.rs, title_written_at), not all of them. After mandy: RX 6800, frame -2.2 ms (+-1.0) median. '0' in -More: all.
+    VICTORY_COPY_SCOPED = '1'
+    # A thread also remembers what its asks for memory outside buffers found, while the buffers' and windows' tables
+    # are unchanged (shadow.rs, quick_windows; after mandy d27ba8b68: frame -0.9 to -2.4 ms). '0' in -More: off.
+    VICTORY_QUICK_FIND_WINDOWS = '1'
+    # The title's physical pages in sections of 16 MiB instead of one section an allocation: the host walks a
+    # section's views under its lock for each page it moves, and every map and unmap of the title's waits for it
+    # (xmem.rs, section_pages; after mandy: frame mean 111.6 -> 94.4 ms, title memory held for mapping 43 -> 9 ms
+    # a frame). Unset or '0' in -More: one section an allocation. Left out with VICTORY_PORT_CONSTANTS=1.
+    VICTORY_SECTION_MB = '16'
+    # The textures the title fills go back to its memory (texback.rs, PR 554), off: on the boat run of 2026-12-04 it
+    # copied 3.56 GB back and took 'read-backs and lists' from 4.8 to 30 ms, frame 71.6 -> 50.5 ms with it off.
+    VICTORY_COPY_BACK = '0'
+    # foxhound-Kestrel performance pack (2026-12-04): guarded placed reads, pooled write-back scratch, 4 KiB guard pages,
+    # tighter watch coalescing, card steps off submit lane, texture rehash backoff, lock-free journal mirror,
+    # and soft dual-CCD placement (no-op on single-CCD / hybrid CPUs).
+    VICTORY_PLACED_READS = '1'; VICTORY_SCRATCH_PLACED = '1'
+    VICTORY_GUARD_PAGES = '1'; VICTORY_GUARD_PAGES_HOT_MS = '50'
+    VICTORY_ASK_NEAR = '1'; VICTORY_CARD_STEPS_ASIDE = '1'
+    VICTORY_TEXTURE_TURN_MAX = '64'; VICTORY_CARD_ALL = '1'
+    VICTORY_JOURNAL_MIRROR = '1'; VICTORY_DUAL_CCD = '1'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }

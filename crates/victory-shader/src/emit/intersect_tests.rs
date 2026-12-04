@@ -819,6 +819,23 @@ fn a_walk_over_title_memory_counts_the_lanes_the_loop_limit_stops() {
     assert!(!counts_cut_lanes(&native(&looped(&program(true, Descriptor::Table)))));
 }
 
+/// With `VICTORY_BVH_MISS=1` (`TEST_MISS` here) a node test reads no node: a box enters no child
+/// and anything else is missed, so the program is not the walk, and shorter than it, in both forms.
+#[test]
+fn a_node_test_with_bvh_miss_reads_nothing_and_is_not_the_walk() {
+    use super::lower::intersect::TEST_MISS;
+    for wide in [true, false] {
+        let (walk, _) = build(wide, WHOLE).expect("the walk lowers");
+        assert!(!TEST_MISS.get());
+        TEST_MISS.set(true);
+        let missed = build(wide, WHOLE);
+        TEST_MISS.set(false);
+        let (missed, _) = missed.expect("the miss form lowers");
+        assert_ne!(walk.dxil, missed.dxil, "wide={wide}: not the walk");
+        assert!(missed.dxil.len() < walk.dxil.len(), "wide={wide}: reads nothing, so smaller");
+    }
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two

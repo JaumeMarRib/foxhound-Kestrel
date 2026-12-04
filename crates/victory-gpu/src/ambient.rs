@@ -68,6 +68,15 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light (not the
     /// volumetric nor the screen probes' miss programs).
     Miss,
+    /// After ProjectLeonida/mandy ce55bf1c0 (NotRexed), `LEONIDA_REFLECT_MOST`: keeps the
+    /// reflections of the frames before (the title's history update, dispatched indirectly).
+    /// Without rays they hold the miss colour, the sky, on every glossy texel: eyes that glow
+    /// white and an oily sheen on wooden floors. See [`reflect_most`].
+    Reflect,
+    /// After ProjectLeonida/mandy 915f7654b (NotRexed), `LEONIDA_AMBIENT_ALPHA`: filters the
+    /// light of transparent surfaces and particles, a volume before the eye (the last program
+    /// that writes it). See [`alpha`].
+    Alpha,
 }
 
 /// A program's name in the title's shader container, kept as its length and
@@ -104,7 +113,7 @@ pub(crate) fn holds(container: &[u8], name: Name) -> bool {
 }
 
 /// The names the stand-in follows, from the title profile's `ambient.*`
-/// roles (`resolve`, `radiance`, `air`, `miss`); a role the profile does not
+/// roles (`resolve`, `radiance`, `air`, `miss`, `reflect`, `alpha`); a role the profile does not
 /// name is followed by nothing.
 struct Names {
     resolve: Option<Name>,
@@ -112,6 +121,8 @@ struct Names {
     air: Option<Name>,
     /// Followed by the eight hex digits of a variant's hash and `_`.
     miss: Option<Name>,
+    reflect: Option<Name>,
+    alpha: Option<Name>,
 }
 
 /// The title profile's names, read once.
@@ -123,8 +134,16 @@ fn title_names() -> &'static Names {
             radiance: crate::title::name("ambient.radiance"),
             air: crate::title::name("ambient.air"),
             miss: crate::title::name("ambient.miss"),
+            reflect: crate::title::name("ambient.reflect"),
+            alpha: crate::title::name("ambient.alpha"),
         };
-        if names.resolve.is_none() && names.radiance.is_none() && names.air.is_none() && names.miss.is_none() {
+        if names.resolve.is_none()
+            && names.radiance.is_none()
+            && names.air.is_none()
+            && names.miss.is_none()
+            && names.reflect.is_none()
+            && names.alpha.is_none()
+        {
             if shape_on() {
                 tracing::info!(
                     profile = victory_profile::get().is_some(),
@@ -308,6 +327,10 @@ fn role_in(container: &[u8], names: &Names) -> Option<Role> {
         Some(Role::Air)
     } else if names.miss.is_some_and(|name| is_miss(container, name)) {
         Some(Role::Miss)
+    } else if holds(names.reflect) {
+        Some(Role::Reflect)
+    } else if holds(names.alpha) {
+        Some(Role::Alpha)
     } else {
         None
     }
@@ -330,6 +353,12 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the title's history update keeps the reflections (R32_UINT of R9G9B9E5), as
+/// lepotane/VIctory-leonida measured (ProjectLeonida/mandy `ambient.rs`).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where the program that filters the light of transparent surfaces and particles writes it (a
+/// volume of R11G11B10), as KyleS98/VIctory-Neo a6e85c6 measured.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -434,6 +463,44 @@ fn air() -> f32 {
     })
 }
 
+/// A multiple read from a switch's text: a finite number over 0 (or, with `zero`, 0 too), else
+/// `unset`.
+fn multiple(set: &str, zero: bool, unset: f32) -> f32 {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && (*v > 0.0 || (zero && *v == 0.0))).unwrap_or(unset)
+}
+
+/// How many times the estimate the title's own result may keep
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, 4 when unset; the launcher sets 2). Without rays the
+/// probes hold the sky's light indoors too; at 4 times the estimate a room looked towards a
+/// window or the sky goes very bright. After ProjectLeonida/mandy fee07ff77 (`LEONIDA_AMBIENT_MOST`).
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| multiple(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default(), false, 4.0))
+}
+
+/// The brightest a reflection may be, as a multiple of the light around
+/// (`VICTORY_REFLECT_MOST=<multiple>`; unset or 0: reflections as the title left them). Also
+/// pulls colours far from grey towards it: the misses' sky and stale history are what made eyes
+/// and posters glow. With 0.5 the oily white sheen of wooden floors indoors and the white glow of
+/// eyes are gone and outdoors the water and sky look the same (ProjectLeonida/mandy ce55bf1c0,
+/// NotRexed; `LEONIDA_REFLECT_MOST`, from maren-halv/VIctory-DXR 6c30d58).
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| multiple(&std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default(), true, 0.0))
+}
+
+/// The most light transparent surfaces and particles get from around them, as a multiple of the
+/// light around (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: what the title has). The title
+/// keeps that light in a volume before the eye from rays of its own; without the structures
+/// they find the sky from everywhere and the dust in a room's air is lit as under the open sky:
+/// white specks all over the picture. Bounded right after the last program that writes it, by the
+/// pass that bounds the air's light. From KyleS98/VIctory-Neo a6e85c6 through ProjectLeonida/mandy
+/// 915f7654b (NotRexed; `LEONIDA_AMBIENT_ALPHA`), GPL-3.0-or-later.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| multiple(&std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default(), false, 0.0))
+}
+
 /// Which colours of what the probes' memory held are taken as garbage and dropped
 /// (`VICTORY_AMBIENT_FILTER`): 0 none; 1 (unset) magenta and deep blue, as in 0.8.2; 2 neon green
 /// too. The green clause after VIctory-xmem 5a60834 (lobomfz; ported there from coastingVI by
@@ -484,6 +551,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    guard: ID3D12PipelineState,
     keep_depth: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -522,6 +590,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let guard = pipeline("GUARD", s!("guard_reflect"))?;
     let keep_depth = pipeline("RAISE", s!("keep_depth"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -534,6 +603,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        guard,
         keep_depth,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -874,8 +944,8 @@ fn size_text(word: u64) -> String {
 /// the stand-in recorded its passes after it, how often it left the title's
 /// output as it was because no frame's light had been kept yet, and the frame
 /// of the first time it recorded (`u64::MAX`: never).
-static FOLLOWED: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
-static FOLLOWED_FIRST: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
+static FOLLOWED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+static FOLLOWED_FIRST: [AtomicU64; 6] = [const { AtomicU64::new(u64::MAX) }; 6];
 
 /// Counts a call of [`after`] for `role`; every ten seconds an info line says
 /// the counts since the start. A room left dark (the walls unlit where no
@@ -889,6 +959,8 @@ fn note_role(role: Role, recorded: bool) {
         Role::Radiance => 1,
         Role::Air => 2,
         Role::Miss => 3,
+        Role::Reflect => 4,
+        Role::Alpha => 5,
     };
     FOLLOWED[at][usize::from(!recorded)].fetch_add(1, Relaxed);
     if recorded {
@@ -942,6 +1014,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
+    // (The history's guard and the transparent surfaces' bound are off at 0, and with the constant.)
+    if (role == Role::Alpha && (constant > 0.0 || alpha() == 0.0)) || (role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0)) {
+        return false;
+    }
     let estimate = role == Role::Miss || constant == 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
@@ -992,15 +1068,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 17];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[9] = most().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(kept);
     words[13] = garbage();
@@ -1008,6 +1084,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Floor { share: floor, least } = if matches!(pass.stats, Some((_, Some(_)))) { floor_set() } else { Floor { share: 0.0, least: 0.0 } };
     words[14] = least.to_bits();
     words[15] = floor.to_bits();
+    words[16] = reflect_most().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1015,7 +1092,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1040,7 +1117,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     floor_line(data);
                 }
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
+            Role::Reflect => run(&pass.guard, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1084,6 +1164,18 @@ mod tests {
     }
 
     #[test]
+    fn the_bounds_are_multiples_or_unset() {
+        assert_eq!(multiple("2", false, 4.0), 2.0);
+        assert_eq!(multiple(" 0.5 ", true, 0.0), 0.5);
+        assert_eq!(multiple("", false, 4.0), 4.0);
+        assert_eq!(multiple("0", false, 4.0), 4.0);
+        assert_eq!(multiple("0", true, 7.0), 0.0);
+        assert_eq!(multiple("-1", true, 0.0), 0.0);
+        assert_eq!(multiple("nan", false, 4.0), 4.0);
+        assert_eq!(multiple("inf", false, 4.0), 4.0);
+    }
+
+    #[test]
     fn specular_settings() {
         assert_eq!(parse_specular(""), None);
         assert_eq!(parse_specular("0"), None);
@@ -1102,11 +1194,15 @@ mod tests {
             radiance: Some(name(b"CS_Test_Radiance")),
             air: Some(name(b"CS_Test_Air")),
             miss: Some(name(b"CS_TestMiss_")),
+            reflect: Some(name(b"CS_Test_History")),
+            alpha: Some(name(b"CS_Test_Alpha")),
         };
         let role = |c: &[u8]| role_in(c, &names);
         assert_eq!(role(b"..CS_Test_Resolve_00000001_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_Test_Radiance_00000002.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_Test_Air_00000003"), Some(Role::Air));
+        assert_eq!(role(b"CS_Test_History_1234"), Some(Role::Reflect));
+        assert_eq!(role(b"..x:CS_Test_Alpha_08e7839f_Wrapped.."), Some(Role::Alpha));
         assert_eq!(role(b"CS_Resolve"), None);
         assert_eq!(role(b"..CS_TestMiss_00000004_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_TestMiss_Extra_00000005_Wrapped.."), None);

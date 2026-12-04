@@ -165,7 +165,7 @@ mod tests {
         };
         let sent = crate::timeline::ticks();
         {
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut submitted = super::lockwho::lock(&host.submitted, super::lockwho::OTHER);
             // Behind every submission published and not sent yet
             // (`VICTORY_SUBMIT_SPLIT`), whose fence values are lower.
             super::wait_sent();

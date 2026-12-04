@@ -139,6 +139,14 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            // With `VICTORY_SHADER_ONLY`, `VICTORY_SHADER_SAVE` also takes the program's
+                            // machine code, the bytes a title profile's code patches name offsets in.
+                            if only.is_some()
+                                && let Some(dir) = &save
+                            {
+                                let h = blake3::hash(&bytes).to_hex();
+                                std::fs::write(dir.join(format!("{}.code.bin", &h[..16])), &n.code)?;
+                            }
                             if disasm {
                                 listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
                                 listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
@@ -199,7 +207,10 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
-                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    // The container's digest (bytes 4..20 of the header) is how a title profile's
+                    // translator roles name a program.
+                    let digest: String = bytes.get(4..20).unwrap_or(&[]).iter().map(|b| format!("{b:02x}")).collect();
+                    println!("{}{} #{} digest={digest}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
                         println!("{l}");
                     }

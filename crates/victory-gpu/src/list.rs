@@ -1036,6 +1036,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst, to);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1054,6 +1055,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Into title memory too, as the console's copy (`crate::texback`).
+            if crate::texture::title_written(to) {
+                list.texture_copied(dst, None);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1239,6 +1244,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource, to);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1283,6 +1289,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Into title memory too, as the console's copy (`crate::texback`): the
+        // level it wrote.
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst.resource, Some(dst.footprint.offset as u32));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1414,6 +1425,13 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[cfg(windows)]
+fn resolve_extent(width: u64, height: u32, levels: u16, subresource: u32) -> (u64, u32) {
+    // Mip varies fastest in a D3D12 subresource index, before array slice and plane.
+    let mip = subresource % u32::from(levels.max(1));
+    (width.checked_shr(mip).unwrap_or(0).max(1), height.checked_shr(mip).unwrap_or(0).max(1))
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1448,13 +1466,16 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst, to);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            let dst_size = resolve_extent(a.Width, a.Height, a.MipLevels, dst_sub);
+            let src_size = resolve_extent(b.Width, b.Height, b.MipLevels, src_sub);
+            if dst_size == src_size {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
@@ -1462,8 +1483,8 @@ extern "system" fn resolve(
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dst_size.0.min(src_size.0) as i32,
+                    bottom: dst_size.1.min(src_size.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -1477,6 +1498,10 @@ extern "system" fn resolve(
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
+        }
+        // Into title memory too, as the console's resolve (`crate::texback`).
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst, Some(dst_sub));
         }
     }
     #[cfg(not(windows))]
@@ -1532,6 +1557,10 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        // A clear writes the target too: the phone camera's photo may only be
+        // cleared before a copy or a draw, and must reach title memory all
+        // the same ([`crate::texback`]).
+        list.render_target_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1780,6 +1809,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        let skipped = wait_called(1);
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             crate::host::prof::mark(list, crate::host::prof::WAIT, 0, String::new);
@@ -1805,7 +1835,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            if !skipped {
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2366,12 +2398,43 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Counts the title's waits for earlier shader writes (`kind` 0: barrier groups, 1: pipeline
+/// syncs), said every 100,000 calls with the frame, and answers whether to leave this one out:
+/// `VICTORY_BARRIER_SKIP=groups|sync|both`, a timing experiment for how much of the card's time the
+/// waits cost. A shader may then read what another has not finished writing: the picture is not to
+/// be trusted, and the card may be lost.
+#[cfg(windows)]
+fn wait_called(kind: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SKIP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    static CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let skip = *SKIP.get_or_init(|| match std::env::var("VICTORY_BARRIER_SKIP").as_deref() {
+        Ok("groups") => 1,
+        Ok("sync") => 2,
+        Ok("both") => 3,
+        _ => 0,
+    });
+    let calls = CALLS[kind].fetch_add(1, Ordering::Relaxed) + 1;
+    if calls.is_multiple_of(100_000) {
+        tracing::info!(
+            "the title's waits for earlier shader writes since the start, at frame {}: {} barrier groups, {} pipeline syncs (VICTORY_BARRIER_SKIP bits {})",
+            crate::frame::current(),
+            CALLS[0].load(Ordering::Relaxed),
+            CALLS[1].load(Ordering::Relaxed),
+            skip
+        );
+    }
+    skip & (1 << kind) != 0
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(windows)]
+    let skipped = count > 0 && wait_called(0);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2389,7 +2452,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if !skipped {
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2615,6 +2680,19 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_extents_use_the_selected_mip_of_each_resource() {
+        // Same base size, but the destination is array slice 5, mip 2.
+        let src = resolve_extent(19, 7, 1, 0);
+        let dst = resolve_extent(19, 7, 5, 5 * 5 + 2);
+        assert_eq!((src, dst), ((19, 7), (4, 1)));
+        // A different base size can still describe a matching subresource.
+        assert_eq!(dst, resolve_extent(4, 1, 1, 3));
+        assert_eq!(resolve_extent(19, 7, 5, 5 * 6), src);
+        assert_eq!(resolve_extent(19, 7, 5, 4), (1, 1));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

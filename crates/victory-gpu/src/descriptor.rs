@@ -605,14 +605,7 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
-            }
-        }
+        let parts = sync_record_parts(taken, start as usize, step, heap.desc.count);
         // (`VICTORY_VIEW_SPLIT_ADAPTIVE`: written records past the line raise
         // it before this pass mirrors, so they are mirrored in it.)
         if let Some(top) = parts.iter().map(|&(_, to)| ((to - start as usize) as u64).div_ceil(step)).max()
@@ -630,7 +623,7 @@ pub(crate) fn sync_heaps() {
         // (The heap's size taken here: the heap itself is not shared with the jobs.)
         let heap_count = heap.desc.count;
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        let mut found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
@@ -657,11 +650,11 @@ pub(crate) fn sync_heaps() {
                     host::title_page_past_share(first_slot, mirrored_count);
                     let past = ((to - start as usize) as u64).div_ceil(step) - first_slot;
                     host::texture_slots_past_share(past, ((to - start as usize) as u64).div_ceil(step).saturating_sub(1));
+                    continue;
                 }
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
+                let first = slots.start;
+                let lead = from;
+                let to = (start + slots.end * step) as usize;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
@@ -713,7 +706,19 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if !samplers && word(0) == VIEW_TAG {
+                    let tagged = word(0) == VIEW_TAG;
+                    let bucket = if !tagged {
+                        // No view, in a slot that shows none: nothing to make or
+                        // unmake (32,000 of 41,000 a frame on the water, run
+                        // b2-water).
+                        if host.shows_none(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        if samplers { 3 } else { 0 }
+                    } else if samplers {
+                        3
+                    } else {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
@@ -724,33 +729,28 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        let kind = word(2) >> KIND_SHIFT;
+                        if matches!(kind, CONSTANT | PLACED) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
-                    }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
-                    }
+                        if kind == 0 { 1 } else { 2 }
+                    };
                     out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
+                    out.kinds[bucket] += 1;
                 }
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
+        let (mut waiting, mut making) = (0, 0);
+        for part in &mut found {
+            let part = part.get_mut().unwrap_or_else(|e| e.into_inner());
+            waiting += part.wait.len();
+            making += part.make.len();
+        }
+        wait.reserve_exact(waiting);
+        make.reserve_exact(making);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -974,6 +974,31 @@ fn changed_slots(
     let first = from / step;
     let last = to.div_ceil(step).min(u64::from(mirrored_count));
     first.min(last)..last
+}
+
+/// Give each touched record to exactly one worker. Keep page-sized batches, but
+/// isolate a record spanning two pages so a failed read cannot hide its neighbors.
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to { continue; }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// The title's view heap that shaders of a list without one get their views
@@ -2739,6 +2764,58 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dirty_parts_cover_only_touched_records_once() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            for offset in [0usize, 1, 8, step - 1] {
+                let start = page - offset;
+                let count = page / step + 3;
+                let end = start + count * step;
+                let dirty = vec![(end - 1, end + 1), (start + 1, start + 2),
+                                 (start + 5, start + 8), (2 * page - 1, 2 * page + 1)];
+                let expected: Vec<_> = (0..count).filter(|i| dirty.iter().any(|&(a, b)|
+                    a < start + (i + 1) * step && start + i * step < b)).collect();
+                let mut seen = Vec::new();
+                for (a, b) in sync_record_parts(dirty, start, step as u64, count as u32) {
+                    assert_eq!(((a - start) % step, (b - start) % step), (0, 0));
+                    assert!(a / page == (b - 1) / page || b - a == step);
+                    seen.extend((a - start) / step..(b - start) / step);
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 and an isolated descriptor sync pass"]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page = crate::watch::PAGE;
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let at = unsafe { mem.cast::<u8>().add(page - 8) };
+        let mut h = std::ptr::null();
+        let desc = HeapDesc { kind: SAMPLERS, count: 2, flags: SHADER_VISIBLE, nodes: 1 };
+        assert_eq!(create(desc, Placement { address: at as u64, size: 32 }, &mut h), S_OK);
+        let host = heap(h).host().expect("hardware descriptor heap required");
+        let mut source = [0u64; 2];
+        let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+        // The record has eight bytes on each side of the watch-page boundary.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+        assert!(!host.made(0));
+        sync_heaps();
+        let made = (host.made(0), host.made(1));
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        unsafe { VirtualFree(mem, 0, MEM_RELEASE) };
+        assert_eq!(made, (true, false));
     }
 
     /// A placed view heap of 64 slots, one of them given a buffer view that no

@@ -532,7 +532,7 @@ fn memory_line() {
          ({} MB; the title fills {} MB, targets and twins {} MB), tile heaps {} MB, copies of title memory {} MB (their hashes \
          {} MB), windows {} MB, windows the CPU maps {} MB, free in texture blocks {} MB (blocks {} MB), the profile {} MB; \
          not counted by us (driver, DLSS and frame generation, pipelines, swap chain, our small buffers) {} MB; the PC's memory \
-         shared with the card {} MB in use (staging blocks {} MB)",
+         shared with the card {} MB in use (staging and small-buffer blocks {} MB)",
         mb(own[1]),
         mb(own[0]),
         mb(ours),

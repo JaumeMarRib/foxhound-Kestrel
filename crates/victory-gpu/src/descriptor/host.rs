@@ -2165,6 +2165,11 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
+            // As in Darner: a partial copy cannot vouch for the previous whole upload.
+            if e.flags & FLAG_CHECKED != 0 {
+                self.checked.remove(&index);
+                e.flags &= !FLAG_CHECKED;
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
@@ -2820,6 +2825,41 @@ pub(crate) fn probe_view_limit() {
 /// for it, and the card stopped within frames). 2^18 leaves 737,000; a
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
+
+/// Whether what a dynamic slot shows is kept by the list that took the slot, not by the slot. A dynamic slot is a
+/// list's from when its tables take it until the list's submissions have run (`crate::list::recycle` gives it back,
+/// then resets the host list), and a list keeps what it is told to until its reset. Each slot kept its resource
+/// itself instead: its lock, a reference taken and the old one retired, for every slot of every table made afresh
+/// (`keep_ref` 5.4 % of the list threads' samples under `make_listed`, in mandy's profile `list-d58`). A list sees
+/// the same few resources in most of its slots; it keeps each once ([`HostList::keep_once`]). Only while a list binds
+/// on the thread ([`keeping`]). After ProjectLeonida/mandy 9899a9801 (NotRexed, `LEONIDA_KEEP_BY_LIST`), from
+/// ReZOnGithub/VIctory-lap 1641cb6 (GPL-3.0-or-later): by turns of 4 s standing (mandy's runs d65) the frame's median
+/// -1.33 +-0.58 and -0.51 +-0.25 ms. `VICTORY_KEEP_BY_LIST=0`: each slot keeps its own, as before.
+fn keep_by_list() -> bool {
+    crate::toggled!("VICTORY_KEEP_BY_LIST")
+}
+
+thread_local! {
+    /// The list that binds on this thread now ([`keeping`]); null: none.
+    static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The resources this thread had a list keep: (the list, its resets), their addresses.
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+}
+
+/// While it lives, dynamic slots made on this thread have what they show kept by its list ([`keep_by_list`]).
+pub(crate) struct Keeping(*const crate::host::HostList);
+
+/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots.
+pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+    Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPER.set(self.0);
+    }
+}
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
@@ -5222,13 +5262,16 @@ impl HostHeap {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
+            // (Without raw twins in the heaps, as on NVIDIA, none is made
+            // here either: every heap of views has them or none does.)
+            let twinning = self.raw != 0;
+            let at = (1 + u32::from(twinning)) * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            if at + u32::from(twinning) >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
             }
-            let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            let twin = twinning && twinned(&view);
+            let kept = make_twinned(&view, views.slot(at), twinning.then(|| views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
             let address = view_address(&view).unwrap_or(0);
             let listed = Listed {
@@ -5367,10 +5410,45 @@ impl HostHeap {
         }
     }
 
+    /// With [`keep_by_list`]: a dynamic slot made while a list binds on this thread ([`keeping`]) has what it shows
+    /// kept by that list, once for all of the list's slots that show it. Whether that was done.
+    fn kept_by_list(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        if index < self.count || index >= self.count + self.dynamic || !keep_by_list() {
+            return false;
+        }
+        let list = KEEPER.get();
+        if list.is_null() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed while its guard lives, on this thread; the guard takes
+            // it back.
+            let list = unsafe { &*list };
+            // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
+            // keeps it keeps until its next reset.
+            let key = (std::ptr::from_ref(list) as usize, list.resets());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            if fresh {
+                list.keep_once(resource);
+            }
+        }
+        true
+    }
+
     /// Replaces slot `index`'s retained resource with `resource` and returns
     /// the previously held resource if replaced (without retiring if the raw
     /// COM pointer matches).
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        if self.kept_by_list(index, resource.as_ref()) {
+            return None;
+        }
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -5385,6 +5463,9 @@ impl HostHeap {
     /// Holds `resource` in slot `index` and returns the previously held
     /// resource if replaced (without cloning when the raw COM pointer matches).
     fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        if self.kept_by_list(index, resource) {
+            return None;
+        }
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -5744,7 +5825,13 @@ impl HostHeap {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            if let Some((_, mut slots)) = waiting.pop_front() {
+                if out.is_empty() {
+                    out = slots;
+                } else {
+                    out.append(&mut slots);
+                }
+            }
         }
         drop(waiting);
         out.sort_unstable();
@@ -7692,6 +7779,11 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    match step {
+        16 => return changed_records_fixed::<16>(last, records, first, out),
+        32 => return changed_records_fixed::<32>(last, records, first, out),
+        _ => {}
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -7703,6 +7795,30 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
                 old.copy_from_slice(new);
                 out.push(first + (b * AT_A_TIME + n) as u32);
             }
+        }
+    }
+}
+
+fn changed_records_fixed<const N: usize>(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    const GROUP: usize = 16;
+    let count = last.len().min(records.len()) / N;
+    let (blocks, tail) = last[..count * N].as_chunks_mut::<N>().0.as_chunks_mut::<GROUP>();
+    let (new_blocks, new_tail) = records[..count * N].as_chunks::<N>().0.as_chunks::<GROUP>();
+    for (b, (old, new)) in blocks.iter_mut().zip(new_blocks).enumerate() {
+        if old != new {
+            copy_changed(old, new, first, b * GROUP, out);
+        }
+    }
+    if tail != new_tail {
+        copy_changed(tail, new_tail, first, blocks.len() * GROUP, out);
+    }
+}
+
+fn copy_changed<const N: usize>(old: &mut [[u8; N]], new: &[[u8; N]], first: u32, start: usize, out: &mut Vec<u32>) {
+    for (n, (old, new)) in old.iter_mut().zip(new).enumerate() {
+        if old != new {
+            *old = *new;
+            out.push(first + (start + n) as u32);
         }
     }
 }
@@ -9357,15 +9473,19 @@ mod tests {
         assert!(q.was_uploaded(10));
         check_invariants(&q);
 
-        q.recheck(10, w10, 8, (0x1000, 4096), 0xabc, 1, 5);
+        q.recheck(10, w10, 8, (0x1000, 65536), 0xabc, 1, 5);
         assert_eq!(q.mapped(10), 0);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        assert_eq!(q.checked(10), Some((0x1000, 65536, 0xabc, 1, 5)));
         check_invariants(&q);
 
-        // `partly` after `recheck` keeps `checked` untouched (exact parity).
-        q.partly(10, w10, 9, 8192);
-        assert_eq!(q.mapped(10), 8192);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        // Only the matching partial upload supersedes the whole fingerprint.
+        q.partly(10, w10.wrapping_sub(1), 9, 4096);
+        assert!(q.checked(10).is_some());
+        q.partly(10, w10, 9, 4096);
+        assert_eq!(q.mapped(10), 4096);
+        assert_eq!(q.checked(10), None);
+        let (due, known) = q.due_and_census(9).0.ordered(32);
+        assert_eq!(known[due.iter().position(|&s| s == (10, w10)).unwrap()], None);
         check_invariants(&q);
 
         // In-place overwrite reuses slot position and clears both cold maps.

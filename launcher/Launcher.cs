@@ -16,7 +16,7 @@
 //  - makes a desktop shortcut on the first start.
 //
 // It only starts victory.exe (beside it) with environment switches; nothing of the title is in
-// it. Settings: %LOCALAPPDATA%\foxhound\launcher.ini. Logs: %LOCALAPPDATA%\foxhound\logs.
+// it. Settings: %LOCALAPPDATA%\foxhound-kestrel\launcher.ini. Logs: %LOCALAPPDATA%\foxhound-kestrel\logs.
 //
 // Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
 // Windows 10/11 has (C# 5: no newer syntax here).
@@ -34,15 +34,15 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Foxhound launcher")]
-[assembly: AssemblyProduct("Foxhound")]
-[assembly: AssemblyDescription("Settings and start for the foxhound layer")]
+[assembly: AssemblyTitle("foxhound-Kestrel launcher")]
+[assembly: AssemblyProduct("foxhound-Kestrel")]
+[assembly: AssemblyDescription("Settings and start for the foxhound-Kestrel layer (fork of foxhound)")]
 [assembly: AssemblyCompany("readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.3.5")]
-[assembly: AssemblyFileVersion("0.8.3.5")]
+[assembly: AssemblyVersion("0.8.3.6")]
+[assembly: AssemblyFileVersion("0.8.3.6")]
 
-namespace Foxhound
+namespace FoxhoundKestrel
 {
     // The launcher reads no keys, changes no other program's window and starts no system tools: the
     // game's own window tells it of F1 and F2 (VICTORY_LAUNCHER_KEYS) and takes its display mode itself
@@ -183,10 +183,10 @@ namespace Foxhound
     // key wins.
     class Store
     {
-        // (FOXHOUND_TEST_DIR=<folder>: another settings folder, for trying the launcher without touching the player's.)
-        public static readonly string Dir = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FOXHOUND_TEST_DIR"))
-            ? Environment.GetEnvironmentVariable("FOXHOUND_TEST_DIR")
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxhound");
+        // (KESTREL_TEST_DIR=<folder>: another settings folder, for trying the launcher without touching the player's.)
+        public static readonly string Dir = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KESTREL_TEST_DIR"))
+            ? Environment.GetEnvironmentVariable("KESTREL_TEST_DIR")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxhound-kestrel");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
@@ -332,8 +332,8 @@ namespace Foxhound
         public static string Away(string here)
         {
             if (File.Exists(Path.Combine(here, "victory.exe"))) return null;
-            return "victory.exe is not beside Foxhound.exe (" + here + ").\n\n" +
-                "Unpack the whole release zip into one folder first, then start Foxhound.exe from there (not from inside the zip).";
+            return "victory.exe is not beside foxhound-Kestrel.exe (" + here + ").\n\n" +
+                "Unpack the whole release zip into one folder first, then start foxhound-Kestrel.exe from there (not from inside the zip).";
         }
 
         public const string Question =
@@ -789,35 +789,43 @@ namespace Foxhound
         // Whether a VRAM limit of `gb` is offered for this card: under its own memory (all, when it is not known).
         public static bool VramOffered(Card card, double gb) { return card.Gb <= 0 || gb < card.Gb - 0.25; }
 
-        // The switch set tested on a 12 GB RTX card (see scripts\play-foxhound.ps1 for what each is). v0.8.2's, less its
-        // leave-out (a title profile's leave_out role names those programs) and its texture pass time (the engine's
-        // default since 0.8.3.5). The launcher sets no engine defaults of its own beyond these: 0.8.3's KEEP_SHOWN=2,
-        // QUEUE_SNAPSHOT=1, TEXTURE_STAGE_MS=24, PRESSURE_RELATIVE and the 16 GB window layout were never measured as
-        // shipped and are gone (the last is the "PC memory" row now).
+        // The switch set tested on a 12 GB RTX card (see scripts\play-kestrel.ps1 for what each is).
+        // Extends foxhound v0.8.3.5 with the foxhound-Kestrel submission, write-watch, pool, and dual-CCD defaults.
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
-            "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
-            "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
+            "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2",
+            "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=4", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
             "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
             "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
+            "VICTORY_REPACK=1", "VICTORY_RELEASE_STALE_SLOTS=1", "VICTORY_MERGE_FILLS=1", "VICTORY_ALIAS_DIRECT=1",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
             // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
-            // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on a 12 GB RTX card).
+            // card steps' slots on the sender.
             "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
-            // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
-            // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
+            // Write faults open guarded blocks without the guards' lock (issue #8).
             "VICTORY_FAULT_UNLOCKED=1",
             // Stores of the title's into guarded memory done beside the guard, and blocks written again and again
-            // left open for 50 ms (session opt1, 2026-11-28, 34 A/B phases: waits for the guards 8.7 -> 2.5 ms a
-            // frame, changes of protection 14.3 -> 8.7 ms; on in every short launch after it, no fault seen).
+            // left open for 50 ms.
             "VICTORY_STORE_BESIDE=1", "VICTORY_GUARD_HOT=50",
             "VICTORY_HEAP_SYNC_FIRST=1", "VICTORY_SYNC_IN_PLACE=1", "VICTORY_SPANS_QUICK=1", "VICTORY_SYNC_FINE=1",
-            "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
-            "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1",
-            "VICTORY_PIPELINE_BOOK=1",
+            "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_INDEX_HEAP_SPANS=1", "VICTORY_HELPER_PRIORITY=1",
+            "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5", "VICTORY_AMBIENT_SPECULAR=1",
+            "VICTORY_AMBIENT_MOST=2", "VICTORY_REFLECT_MOST=0.5", "VICTORY_AMBIENT_ALPHA=4",
+            "VICTORY_NAN_GUARD=1", "VICTORY_STATIC_SAMPLERS_LINEAR=profile",
+            "VICTORY_EARLY_DEPTH=1", "VICTORY_PIPELINE_BOOK=1",
+            // Scoped copy invalidation, cached window lookups, 16 MiB memory sections, copy-back off.
+            "VICTORY_COPY_SCOPED=1", "VICTORY_QUICK_FIND_WINDOWS=1", "VICTORY_SECTION_MB=16", "VICTORY_COPY_BACK=0",
+            // foxhound-Kestrel performance pack: guarded placed reads, pooled write-back scratch, 4 KiB guard pages,
+            // tighter watch range coalescing, card steps off submit lane, texture rehash backoff, lock-free
+            // journal mirror, and soft dual-CCD placement (no-op on single-CCD / hybrid CPUs).
+            "VICTORY_PLACED_READS=1", "VICTORY_SCRATCH_PLACED=1",
+            "VICTORY_GUARD_PAGES=1", "VICTORY_GUARD_PAGES_HOT_MS=50",
+            "VICTORY_ASK_NEAR=1", "VICTORY_CARD_STEPS_ASIDE=1",
+            "VICTORY_TEXTURE_TURN_MAX=64", "VICTORY_CARD_ALL=1",
+            "VICTORY_JOURNAL_MIRROR=1", "VICTORY_DUAL_CCD=1",
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -852,6 +860,11 @@ namespace Foxhound
             "VICTORY_PIPELINE_REWAIT", "VICTORY_FACE_SHAPES_WAIT_MS", "VICTORY_PIPELINE_JOURNAL", "VICTORY_BCPACK_NEUTRAL", "VICTORY_D3D12_CHECK",
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
+            "VICTORY_SCRATCH_PLACED", "VICTORY_GUARD_PAGES", "VICTORY_GUARD_PAGES_HOT_MS", "VICTORY_TEXTURE_TURN_MAX",
+            "VICTORY_CARD_ALL", "VICTORY_JOURNAL_MIRROR", "VICTORY_DUAL_CCD", "VICTORY_COPY_SCOPED",
+            "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_SECTION_MB", "VICTORY_COPY_BACK", "VICTORY_REPACK",
+            "VICTORY_RELEASE_STALE_SLOTS", "VICTORY_MERGE_FILLS", "VICTORY_ALIAS_DIRECT", "VICTORY_INDEX_HEAP_SPANS",
+            "VICTORY_SLOW_FRAMES", "VICTORY_RT_RESOLVE",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -1039,7 +1052,7 @@ namespace Foxhound
                     if (!Profile.Loaded) return ProfileStatus.Needed;
                     return s.Get("rt", "off") != "off" ? "Not used while ray tracing is on" : null;
                 case "water": return Profile.Loaded ? null : ProfileStatus.Needed;
-                case "build": return DiagThere() ? null : "Needs victory-diag.exe beside Foxhound.exe (not in the release)";
+                case "build": return DiagThere() ? null : "Needs victory-diag.exe beside foxhound-Kestrel.exe (not in the release)";
             }
             return null;
         }
@@ -1172,6 +1185,12 @@ namespace Foxhound
             // Hardware ray tracing, only while the choice is shown (a value kept from a build that showed it does
             // nothing otherwise). No budget is set here: the layer sizes the structures' memory to each card itself.
             else if (rt == "hardware" && HwRtShown) env["VICTORY_HW_RT"] = "1";
+            else
+            {
+                // RT off: skip miss-only ray walks and RT resolve (~9 ms saved on busy scenes; override in Further switches).
+                env["VICTORY_BVH_MISS"] = "0";
+                env["VICTORY_RT_RESOLVE"] = "0";
+            }
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             if (s.Get("pads", "direct") == "windows") env["VICTORY_HID_PADS"] = "0";
             if (s.Get("stats", "off") == "on") env["VICTORY_PANEL"] = "1";
@@ -1667,7 +1686,7 @@ namespace Foxhound
 
         FolderForm(string description, string start, bool newFolder)
         {
-            Text = "Foxhound";
+            Text = "foxhound-Kestrel";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
@@ -1851,7 +1870,7 @@ namespace Foxhound
             if (o.Key == "rt" && value == "software" && card.Gb > 0 && card.Gb < 12
                 && MessageBox.Show(c.FindForm(),
                     string.Format("Software ray tracing places up to 4 GB more on the card. This card has {0:0.#} GB: the game's memory can overflow into the PC's memory, which is slower, and frame rates can fall far.\n\nTurn it on anyway?", card.Gb),
-                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             {
                 Fill();
                 return;
@@ -1864,7 +1883,7 @@ namespace Foxhound
                 && MessageBox.Show(c.FindForm(),
                     "AMD FSR 3 or Lossless Scaling frame generation together with DLSS " + (dlssNow == "dlaa" ? "DLAA" : "Quality") +
                     " froze the development PC; with DLSS Balanced it did not.\n\nSet DLSS to Balanced? (No keeps your choice.)",
-                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
+                    "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
                 store.Set("dlss", "balanced");
             // AMD FSR frame generation takes its inputs from an upscaling of ours: DLSS's or FSR's. Asked, never set
             // silently (owner, 2026-12-02), and only when FSR upscaling can run; No keeps the choice, and the row then
@@ -1873,7 +1892,7 @@ namespace Foxhound
             if ((o.Key == "framegen" || o.Key == "fsr" || o.Key == "dlss") && store.Get("framegen", "0") == "fsr" && !upscalerOn && Settings.FsrWhy(store) == null
                 && MessageBox.Show(c.FindForm(),
                     "AMD FSR frame generation needs DLSS or FSR upscaling: without one the game can stop on its own check, and frame generation stays off.\n\nTurn FSR upscaling on" + (store.Get("dlss", "balanced") == "dlaa" ? " in place of DLSS DLAA (DLAA upscales nothing)" : "") + "? (No keeps your choice.)",
-                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
+                    "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
             {
                 store.Set("fsr", "auto");
                 // (FSR upscaling runs only with DLSS off: the layer takes one or the other.)
@@ -1895,7 +1914,7 @@ namespace Foxhound
 
         public LoadingForm()
         {
-            Text = "Foxhound";
+            Text = "foxhound-Kestrel";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ControlBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1919,7 +1938,7 @@ namespace Foxhound
             cancel.Click += delegate
             {
                 if (MessageBox.Show(this, "Stop getting ready and go back to the launcher?\n\nWhat is done so far is kept; the rest is done at the next start.",
-                        "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                        "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                 if (Cancelled != null) Cancelled();
             };
             skip = Theme.Button("Skip: start now", false);
@@ -1929,7 +1948,7 @@ namespace Foxhound
             skip.Click += delegate
             {
                 if (MessageBox.Show(this, "Start the game now?\n\nThe pipelines not compiled yet are compiled while you play. Until each is ready, what it draws is left out (objects and effects can be missing) and the frame rate is low. What is compiled is kept for the next start.",
-                        "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                        "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                 skip.Enabled = false;
                 if (Skipped != null) Skipped();
             };
@@ -1954,7 +1973,7 @@ namespace Foxhound
     }
 
     // The settings while playing (F1).
-    // The keyboard and mouse controls: %LOCALAPPDATA%\foxhound\controls.txt. The game reads it
+    // The keyboard and mouse controls: %LOCALAPPDATA%\foxhound-kestrel\controls.txt. The game reads it
     // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
     // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
     // "sensitivity <x>", "invert_y 0|1", "deadzone <x>", "curve <x>", "full_at <n>". A gamepad works beside them.
@@ -2299,7 +2318,7 @@ namespace Foxhound
 
         bool Ask(string text)
         {
-            return MessageBox.Show(this, text, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            return MessageBox.Show(this, text, "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
         void Count()
@@ -2431,7 +2450,7 @@ namespace Foxhound
             caches.Click += delegate { CleanUpCaches(); };
             scroll.Controls.Add(caches);
             y += 34;
-            Label folderNote = Theme.Label("NVIDIA's Streamline SDK (for DLSS) and AMD's FidelityFX SDK (for FSR) are downloaded by you; folders named streamline or fidelityfx beside Foxhound.exe are found by themselves. The cache holds translated shaders and pipelines (several GB): another drive when C: is short of room.", Theme.Small, Theme.Dim);
+            Label folderNote = Theme.Label("NVIDIA's Streamline SDK (for DLSS) and AMD's FidelityFX SDK (for FSR) are downloaded by you; folders named streamline or fidelityfx beside foxhound-Kestrel.exe are found by themselves. The cache holds translated shaders and pipelines (several GB): another drive when C: is short of room.", Theme.Small, Theme.Dim);
             folderNote.AutoSize = false; folderNote.Location = new Point(x, y); folderNote.Size = new Size(w, 50);
             scroll.Controls.Add(folderNote);
             y += 58;
@@ -2524,7 +2543,7 @@ namespace Foxhound
             string found = Directory.Exists(asked) ? Settings.InterposerFolder(asked, 3) : null;
             if (found == null)
             {
-                MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             store.Set("streamline_dir", found);
@@ -2544,7 +2563,7 @@ namespace Foxhound
             string why = found == null ? "no amd_fidelityfx_upscaler_dx12.dll or amd_fidelityfx_framegeneration_dx12.dll in that folder or below it" : Settings.FfxProblem(found);
             if (why != null)
             {
-                MessageBox.Show(this, "That folder cannot serve FSR: " + why + ".", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "That folder cannot serve FSR: " + why + ".", "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             store.Set("fidelityfx_dir", found);
@@ -2560,7 +2579,7 @@ namespace Foxhound
             if (asked == null) return;
             string chosen;
             try { chosen = Path.GetFullPath(asked); Directory.CreateDirectory(chosen); }
-            catch (Exception) { MessageBox.Show(this, "That folder cannot be used:\n" + asked, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            catch (Exception) { MessageBox.Show(this, "That folder cannot be used:\n" + asked, "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), Settings.DefaultCacheDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
             store.Set("cache_dir", isDefault ? "" : chosen);
             store.Save();
@@ -2689,13 +2708,13 @@ namespace Foxhound
             "Welcome to Foxhound.\n\n" +
             "Three steps:\n" +
             "1. Choose the folder of your copy of the game (next).\n" +
-            "2. Add the title profile: put profile.toml and bcpack-tables.bin beside Foxhound.exe, or press \"Load title profile...\".\n" +
+            "2. Add the title profile: put profile.toml and bcpack-tables.bin beside foxhound-Kestrel.exe, or press \"Load title profile...\".\n" +
             "3. Press Play. The settings are chosen for this PC; the preset and \"All settings\" change them.";
 
         const string ProfileHelpText =
-            "The title profile is two files supplied separately from Foxhound: profile.toml and bcpack-tables.bin. They tell Foxhound what it needs to know about the game: where its output size, upscaler and frame rate are set, which of its shaders need fixes, and the table that unpacks its BCPack textures.\n\n" +
+            "The title profile is two files supplied separately from foxhound-Kestrel: profile.toml and bcpack-tables.bin. They tell foxhound-Kestrel what it needs to know about the game: where its output size, upscaler and frame rate are set, which of its shaders need fixes, and the table that unpacks its BCPack textures.\n\n" +
             "To use them, do one of these:\n" +
-            "- Put both files beside Foxhound.exe (or in a folder inside it, or beside the game's .exe), then press Play or restart Foxhound.\n" +
+            "- Put both files beside foxhound-Kestrel.exe (or in a folder inside it, or beside the game's .exe), then press Play or restart foxhound-Kestrel.\n" +
             "- Or press \"Load title profile...\" and choose profile.toml (keep bcpack-tables.bin beside it). They are checked against your game and copied to Foxhound's own folder.\n\n" +
             "Without them the game still starts, but: no 1440p or ultrawide output (the Series X profile runs at the game's own 4K output), no DLSS, FSR or frame generation, no 40 or 60 fps, textures packed with BCPack show flat grey, lit rooms and places flood with white glare (the light estimate needs the profile), and some known shader faults are not fixed.";
 
@@ -2744,14 +2763,14 @@ namespace Foxhound
             Settings.Normalize(store, card);
             store.Save();
 
-            Text = "Foxhound";
+            Text = "foxhound-Kestrel";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 640, x = 28, field = 110;
-            Label head = Theme.Label("Foxhound", Theme.Head, Theme.Text);
+            Label head = Theme.Label("foxhound-Kestrel", Theme.Head, Theme.Text);
             head.Location = new Point(x, 16);
             Label version = Theme.Label("version " + Application.ProductVersion, Theme.Small, Theme.Dim);
             version.AutoSize = false; version.TextAlign = ContentAlignment.TopRight;
@@ -2967,7 +2986,7 @@ namespace Foxhound
                 profileState.ForeColor = Theme.Accent;
                 profileNote.Text = foundProfile != null
                     ? "Found " + foundProfile + ": press \"Install found profile\"."
-                    : "Without it: no 1440p, DLSS, FSR, frame generation or 40/60 fps; BCPack textures show flat grey; lit places flood with white glare. Put profile.toml and bcpack-tables.bin beside Foxhound.exe, or press Load." +
+                    : "Without it: no 1440p, DLSS, FSR, frame generation or 40/60 fps; BCPack textures show flat grey; lit places flood with white glare. Put profile.toml and bcpack-tables.bin beside foxhound-Kestrel.exe, or press Load." +
                       (p.Bcpack == "ok" ? " (A BCPack table file was found: textures are unpacked.)" : "");
             }
         }
@@ -3054,7 +3073,7 @@ namespace Foxhound
                 try { Process.Start(path); return; }
                 catch (Exception) { }
             }
-            MessageBox.Show(this, ProfileHelpText, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, ProfileHelpText, "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         // ---- the title profile ----
@@ -3131,7 +3150,7 @@ namespace Foxhound
             string file = foundProfile;
             if (file == null) return;
             if (MessageBox.Show(this, "A title profile was found:\n" + file + "\n\nInstall it for this game? It is checked against the game, then copied with its table file (bcpack-tables.bin beside it) to Foxhound's own folder.",
-                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 Install(file);
             else
             {
@@ -3143,7 +3162,7 @@ namespace Foxhound
         }
 
         // Lets the player choose a profile.toml (its table file beside it; choosing the .bin takes the profile.toml
-        // beside it); victory.exe checks it against the game and copies both to %LOCALAPPDATA%\foxhound\profiles.
+        // beside it); victory.exe checks it against the game and copies both to %LOCALAPPDATA%\foxhound-kestrel\profiles.
         void LoadProfile()
         {
             string exe = store.Get("game_exe", "");
@@ -3243,7 +3262,7 @@ namespace Foxhound
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe))
             {
-                MessageBox.Show(this, Welcome, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, Welcome, "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 PickGame();
                 return;   // (PickGame asks about the profile, settles the settings and goes on.)
             }
@@ -3272,7 +3291,7 @@ namespace Foxhound
                 }
                 else lead = "These are the recommended settings for this PC; your settings stay unless you agree.";
             }
-            else if (upgraded) lead = "Foxhound was updated. These are the recommended settings for this PC now; your settings stay unless you agree.";
+            else if (upgraded) lead = "foxhound-Kestrel was updated. These are the recommended settings for this PC now; your settings stay unless you agree.";
             else if (store.Get("recommended_for", "") == "no-profile" && Settings.Profile.Loaded)
                 lead = "The title profile is loaded now: 1440p, DLSS and the other choices that need it can be used.";
             if (lead != null)
@@ -3315,7 +3334,7 @@ namespace Foxhound
                     CheckProfile(delegate { Settle(false); Ready(); });
                     return;
                 }
-                if (MessageBox.Show(this, "No executable was found in\n" + chosen + "\n(nor one folder below). Choose another folder?", "Foxhound", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) { RefreshView(); return; }
+                if (MessageBox.Show(this, "No executable was found in\n" + chosen + "\n(nor one folder below). Choose another folder?", "foxhound-Kestrel", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) { RefreshView(); return; }
             }
         }
 
@@ -3332,7 +3351,7 @@ namespace Foxhound
             if (!store.Has("dlss")) { store.Set("dlss", "off"); store.Set("dlss_off_no_folder", "1"); }
         }
 
-        // A FidelityFX folder found without asking: the one given to the layer, or "fidelityfx" beside Foxhound.
+        // A FidelityFX folder found without asking: the one given to the layer, or "fidelityfx" beside foxhound-Kestrel.
         void FindFidelityFx()
         {
             foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_FIDELITYFX_DIR"), Path.Combine(here, "fidelityfx") })
@@ -3347,11 +3366,11 @@ namespace Foxhound
         {
             try
             {
-                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Foxhound.lnk");
+                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "foxhound-Kestrel.lnk");
                 IShellLinkW link = (IShellLinkW)new ShellLinkObject();
                 link.SetPath(Application.ExecutablePath);
                 link.SetWorkingDirectory(here);
-                link.SetDescription("Foxhound launcher");
+                link.SetDescription("foxhound-Kestrel launcher");
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(path, false);
                 return true;
             }
@@ -3391,7 +3410,7 @@ namespace Foxhound
                         "Your choices are kept and apply once their need is met.";
                     string[] buttons = profileWhy ? new string[] { "Load title profile...", "Play without them", "Cancel" } : new string[] { "Play without them", "Cancel" };
                     bool dontAsk;
-                    int pick = ChoiceForm.Ask(this, "Foxhound", text, buttons, "Don't ask again while this stays the same", out dontAsk);
+                    int pick = ChoiceForm.Ask(this, "foxhound-Kestrel", text, buttons, "Don't ask again while this stays the same", out dontAsk);
                     string choice = pick < 0 ? "Cancel" : buttons[pick];
                     if (choice == "Cancel") return;
                     if (choice == "Load title profile...") { LoadProfile(); return; }
@@ -3401,16 +3420,16 @@ namespace Foxhound
             string cpu = CpuCheck.Warning();
             if (cpu != null && !prepareOnly && store.Get("cpu_ok", "") != "1")
             {
-                if (MessageBox.Show(this, cpu, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                if (MessageBox.Show(this, cpu, "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                 store.Set("cpu_ok", "1");
                 store.Save();
             }
             string memory = MemoryCheck.Warning();
-            if (memory != null && !prepareOnly && MessageBox.Show(this, memory, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (memory != null && !prepareOnly && MessageBox.Show(this, memory, "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             string away = D3d12Check.Away(here);
-            if (away != null) { MessageBox.Show(this, away, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning); status.Text = "victory.exe is not beside Foxhound.exe."; return; }
+            if (away != null) { MessageBox.Show(this, away, "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Warning); status.Text = "victory.exe is not beside foxhound-Kestrel.exe."; return; }
             bool fetchD3d12 = D3d12Check.Missing(here, store);
-            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "foxhound-Kestrel", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {
                 status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
                 return;
@@ -3503,13 +3522,13 @@ namespace Foxhound
                     // The supported build has 25,758 (before a first pass has counted them here).
                     if (total == 0) total = 25758;
                     int last = 0;
-                    Stage("Translating the game's shaders", "Once per version of Foxhound, title profile and set of switches: a few minutes.", -1, 0);
+                    Stage("Translating the game's shaders", "Once per version of foxhound-Kestrel, title profile and set of switches: a few minutes.", -1, 0);
                     int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the game's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound, title profile and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        Stage("Translating the game's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of foxhound-Kestrel, title profile and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
                     });
                     if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
                     if (code != 0) { PrepareFailed("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?", code); return; }
@@ -3517,7 +3536,7 @@ namespace Foxhound
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Seconds when they were compiled before; the first time, and after an update of Foxhound or of the graphics driver, much longer.", -1, 0);
+                Stage("Compiling pipelines", "Seconds when they were compiled before; the first time, and after an update of foxhound-Kestrel or of the graphics driver, much longer.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
                 // (A title profile that lists the game's pipelines has them added to the record first: a first
@@ -3620,13 +3639,13 @@ namespace Foxhound
             try
             {
                 // The last 8 logs are kept.
-                string[] old = Directory.GetFiles(Store.LogDir, "foxhound-*.log");
+                string[] old = Directory.GetFiles(Store.LogDir, "kestrel-*.log");
                 Array.Sort(old, StringComparer.Ordinal);
                 for (int n = 0; n < old.Length - 7; n++) { try { File.Delete(old[n]); } catch (IOException) { } }
                 // A capture trigger left by an earlier run (the layer watches the file and does not remove it) would
                 // capture this run's first frame, and a run takes one capture: F2 then did nothing (2026-11-29).
                 try { File.Delete(Path.Combine(Settings.CaptureDir, "go")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                logPath = Path.Combine(Store.LogDir, "foxhound-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                logPath = Path.Combine(Store.LogDir, "kestrel-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
@@ -3819,11 +3838,11 @@ namespace Foxhound
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
-            using (Mutex one = new Mutex(true, "FoxhoundLauncher-7c1e", out first))
+            using (Mutex one = new Mutex(true, "FoxhoundKestrelLauncher-7c1e", out first))
             {
                 if (!first)
                 {
-                    MessageBox.Show("Foxhound is running already (press F1 in the game for its settings).", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("foxhound-Kestrel is running already (press F1 in the game for its settings).", "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 // FSR upscaling did not start in the last game (the game leaves this note): the
@@ -3832,7 +3851,7 @@ namespace Foxhound
                 if (File.Exists(fsrNote))
                 {
                     try { File.Delete(fsrNote); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                    MessageBox.Show("FSR could not start on this driver in the last game; the picture was stretched from the lower internal size instead, so it looked softer.\n\nTurn FSR off here, or update the graphics driver.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("FSR could not start on this driver in the last game; the picture was stretched from the lower internal size instead, so it looked softer.\n\nTurn FSR off here, or update the graphics driver.", "foxhound-Kestrel", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 Application.Run(new MainForm(args));
             }

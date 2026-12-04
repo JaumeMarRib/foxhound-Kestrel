@@ -401,9 +401,20 @@ fn give_back(jobs: Vec<Arc<Job>>) {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        {
+            // After `listed` times out a draw's list can keep the staging
+            // buffer and detile anew into it (it sets `once` to false first,
+            // and detiles under this lock): marking it clean here would lose
+            // what it detiled. Only the one-shot upload is marked.
+            // (As Darner's pull request 104.)
+            let last = job.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            if job.staging.once.load(Relaxed) {
+                job.staging.uploaded.store(true, Relaxed);
+                job.staging.dirty.store(false, Relaxed);
+                *job.staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+                    last.hash.map(|hash| (job.staging.first, hash));
+            }
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

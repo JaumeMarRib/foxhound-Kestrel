@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, StaticSampler, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -92,6 +92,74 @@ impl Default for GraphicsState {
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
+/// After ProjectLeonida/mandy 9cd740fed and 7e45f80c7 (NotRexed), `LEONIDA_STATIC_SAMPLERS_LINEAR`.
+/// `VICTORY_STATIC_SAMPLERS_LINEAR`: immediate samplers of the title's shaders filter linearly in
+/// minification, magnification and mips (anisotropic ones keep their filter; the reduction and
+/// comparison bits stay, so a point comparison becomes a linear one).
+/// - unset, empty or `0`: none; every sampler filters as the title's code says.
+/// - `1`: those of every program.
+/// - a list: those of the programs whose container holds one of the names, or whose hash is one of
+///   the 16 digits; `profile` stands for the hashes of the title profile's
+///   `static_samplers_linear` role (no names of the title are kept in this repository).
+///
+/// What it is for: the posterized picture. The tonemap reads 33^3 identity grading tables at a
+/// log-encoded colour; read unfiltered they give 33 levels over 14 stops, about five flat bands
+/// per doubling of brightness (mandy: 700-1,400 colours in a sky region, 28,000-32,000 with the
+/// samplers linear). What read them unfiltered was a pipeline restored from the pipeline library
+/// with the places of another run's static samplers (`library::with_static_samplers` keeps those
+/// out of it, so this is a second guard for the tonemap alone).
+///
+/// Why not every program: the title point-samples on purpose (the depth-aware upsamples read the
+/// four texels around a pixel one by one and keep those whose depth fits; read linearly each is a
+/// mix across the silhouette, a light rim around trees, wires and signs in fog).
+#[derive(Debug, PartialEq, Eq)]
+enum LinearScope {
+    None,
+    All,
+    /// Program names (anywhere in the container), 16-digit shader hashes, and `profile`.
+    Named(Vec<String>),
+}
+
+impl LinearScope {
+    fn parse(set: &str) -> LinearScope {
+        match set.trim() {
+            "" | "0" => LinearScope::None,
+            "1" => LinearScope::All,
+            names => LinearScope::Named(names.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()),
+        }
+    }
+
+    /// Whether the immediate samplers of the program with `hash` and `container` are made linear.
+    fn takes(&self, hash: &str, container: &[u8]) -> bool {
+        match self {
+            LinearScope::None => false,
+            LinearScope::All => true,
+            LinearScope::Named(names) => names.iter().any(|name| {
+                (name == "profile" && crate::title::plays(hash, "static_samplers_linear"))
+                    || name.eq_ignore_ascii_case(hash)
+                    || container.windows(name.len()).any(|w| w == name.as_bytes())
+            }),
+        }
+    }
+}
+
+/// `filter` (a `D3D12_FILTER`) with linear minification, magnification and mips, unless it is
+/// anisotropic.
+fn linear_filter(filter: u32) -> u32 {
+    if filter & 0x7f != 0x54 && filter & 0x7f != 0x55 { filter & 0x180 | 0x15 } else { filter }
+}
+
+fn linear_scope() -> &'static LinearScope {
+    static SCOPE: std::sync::OnceLock<LinearScope> = std::sync::OnceLock::new();
+    SCOPE.get_or_init(|| {
+        let scope = LinearScope::parse(&std::env::var("VICTORY_STATIC_SAMPLERS_LINEAR").unwrap_or_default());
+        if scope != LinearScope::None {
+            tracing::info!(?scope, "VICTORY_STATIC_SAMPLERS_LINEAR: immediate samplers made linear");
+        }
+        scope
+    })
+}
+
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
         f,
@@ -173,6 +241,17 @@ impl GraphicsState {
                 || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
+    /// Whether draws with this state can write the depth or the stencil
+    /// plane of their target.
+    pub(crate) fn writes_depth_stencil(&self) -> bool {
+        let d = &self.depth;
+        let keeps = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|&op| op == D3D12_STENCIL_OP_KEEP)
+        };
+        d.DepthEnable.as_bool() && d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO
+            || d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && !(keeps(&d.FrontFace) && keeps(&d.BackFace))
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -411,6 +490,9 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Its draws can write depth or stencil
+    /// ([`GraphicsState::writes_depth_stencil`]; false for compute).
+    pub(crate) writes_depth_stencil: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -632,8 +714,17 @@ impl HostPipeline {
                     });
                 }
             }
-            super::samplers::know(&t.static_samplers);
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // (`VICTORY_STATIC_SAMPLERS_LINEAR`: the immediate samplers of the programs named
+            // filter linearly; the list of samplers the driver's table is primed with sees them so.)
+            let made_linear: Vec<victory_shader::emit::StaticSampler>;
+            let static_samplers = if linear_scope().takes(&shader.hash, &shader.container) {
+                made_linear = t.static_samplers.iter().map(|s| StaticSampler { filter: linear_filter(s.filter), ..*s }).collect();
+                &made_linear[..]
+            } else {
+                &t.static_samplers[..]
+            };
+            super::samplers::know(static_samplers);
+            for (n, s) in static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -708,6 +799,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                writes_depth_stencil: false,
             });
         }
         let Some(g) = g else {
@@ -766,6 +858,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                writes_depth_stencil: g.writes_depth_stencil(),
             });
         }
 
@@ -880,6 +973,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth_stencil: g.writes_depth_stencil(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1129,6 +1223,50 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn linear_static_samplers_only_for_the_programs_named() {
+        // Containers hold their names with bytes around them.
+        let tone = b"\x01\x02 PS_ToneTest_00000001_Wrapped\0rest";
+        let fog = b"\x01\x02JCS_ApplyFogTest_00000002_Wrapped\0rest";
+        let hash = "6318f669e4f17d65";
+
+        assert_eq!(LinearScope::parse(""), LinearScope::None);
+        assert_eq!(LinearScope::parse(" 0 "), LinearScope::None);
+        assert_eq!(LinearScope::parse("1"), LinearScope::All);
+        let named = LinearScope::parse(" PS_ToneTest , ,6318F669E4F17D65");
+        assert_eq!(named, LinearScope::Named(vec!["PS_ToneTest".to_owned(), "6318F669E4F17D65".to_owned()]));
+        for container in [&tone[..], &fog[..]] {
+            assert!(!LinearScope::None.takes(hash, container));
+            assert!(LinearScope::All.takes("0000000000000000", container));
+        }
+        let by_name = LinearScope::parse("PS_ToneTest");
+        assert!(by_name.takes("0000000000000000", tone));
+        assert!(!by_name.takes("0000000000000000", fog));
+        // By hash, whatever the container says, in either case of the digits.
+        assert!(named.takes(hash, fog));
+        assert!(!LinearScope::parse("6318f669e4f17d66").takes(hash, fog));
+        // A name longer than the container is not found (no panic).
+        assert!(!LinearScope::parse("PS_ToneTest").takes("0", b"PS_"));
+        // `profile` with no profile naming the role takes nothing.
+        assert!(!LinearScope::parse("profile").takes(hash, fog));
+    }
+
+    #[test]
+    fn a_linear_static_sampler_keeps_comparison_reduction_and_anisotropy() {
+        // Point and mixed filters become MIN_MAG_MIP_LINEAR (0x15).
+        for filter in [0x00, 0x01, 0x04, 0x10, 0x14, 0x15] {
+            assert_eq!(linear_filter(filter), 0x15);
+            // Comparison (0x80), minimum (0x100) and maximum (0x180) stay.
+            for reduction in [0x80, 0x100, 0x180] {
+                assert_eq!(linear_filter(filter | reduction), 0x15 | reduction);
+            }
+        }
+        // Anisotropic filters stay as they are, with point mips or linear.
+        for filter in [0x54, 0x55, 0xd4, 0xd5, 0x154, 0x1d5] {
+            assert_eq!(linear_filter(filter), filter);
+        }
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

@@ -213,6 +213,43 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
     }
 }
 
+/// `VICTORY_LAND_SAME`: a piece whose differing bytes title memory holds
+/// already (a copy at its place that title memory took at submission) puts
+/// nothing and notes no write of a shader; the reference takes the bytes.
+// After ProjectLeonida/mandy b7a58349f (NotRexed).
+#[test]
+fn a_piece_that_title_memory_holds_already_puts_nothing() {
+    assert!(crate::safecopy::on());
+    if !crate::toggled!("VICTORY_LAND_SAME") {
+        return;
+    }
+    let title = Title::new(2 * BLOCK);
+    let len = 3000;
+    let base: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+    let mut now = base.clone();
+    for b in &mut now[100..900] {
+        *b ^= 0x5a;
+    }
+    let mut held = base.clone();
+    // SAFETY: inside the view; the guard goes first.
+    unsafe {
+        crate::watch::writing(title.at, 2 * BLOCK);
+        std::ptr::copy_nonoverlapping(now.as_ptr(), title.at as *mut u8, len);
+    }
+    let before = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view").1;
+    let mut notes = Notes::default();
+    // SAFETY: vectors of `len` bytes.
+    let same = SAME.load(Ordering::Relaxed);
+    let put = unsafe { piece_at(title.at, now.as_ptr(), held.as_mut_ptr(), &[(0, len)], (true, false), &mut notes, std::ptr::null()) };
+    notes.flush();
+    assert_eq!(put, 0);
+    assert!(SAME.load(Ordering::Relaxed) > same, "taken for the same bytes");
+    assert!(held == now, "the reference takes the bytes");
+    assert!(title.bytes()[..len] == now[..]);
+    let (_, written) = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view");
+    assert!(written == before, "no write noted: {written:?} against {before:?}");
+}
+
 /// A piece whose title memory is away only while the runtime changes a
 /// mapping lands when that is done; where it stays away the copy's CPU side
 /// takes the card's bytes (`take`) or not.

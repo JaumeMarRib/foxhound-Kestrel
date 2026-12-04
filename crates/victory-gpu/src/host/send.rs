@@ -104,12 +104,18 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
+/// What submissions that have run gave back, the one longest unused first.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]). Upload
+/// memory is committed memory of the PC's: a PC of 32 GB keeps half, and a
+/// third of that with the commit limit close.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        return 256 << 20;
+    }
+    let most = if crate::residency::limited_host_ram() { 384 << 20 } else { 768 << 20 };
+    if crate::residency::commit_close() { most / 3 } else { most }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -138,7 +144,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            return Some(spare.remove(i));
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -173,12 +179,32 @@ fn rounded(size: u64) -> u64 {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    let kept = kept();
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
+        spare.drain(..over(&sizes, kept)).collect()
+    };
+    // (Released with the lock let go.)
+    drop(dropped);
+}
+
+/// How many of `sizes`, from the one longest unused on, go for the rest to fit
+/// in `kept`. Not the largest first: what a frame of much sends needs again is
+/// what costs most to make.
+fn over(sizes: &[u64], kept: u64) -> usize {
+    let mut total: u64 = sizes.iter().sum();
+    sizes
+        .iter()
+        .take_while(|&&size| {
+            let goes = total > kept;
+            if goes {
+                total -= size;
+            }
+            goes
+        })
+        .count()
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -510,7 +536,15 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, rounded, stream_fence};
+    use super::{COPY_TASK_BYTES, copy_upload, over, pack_copy_tasks, rounded, stream_fence};
+
+    #[test]
+    fn the_send_memory_longest_unused_goes_first() {
+        assert_eq!(over(&[8, 8, 64, 16, 8], 104), 0);
+        assert_eq!(over(&[8, 8, 64, 16, 8], 88), 2);
+        assert_eq!(over(&[64, 16, 8], 24), 1);
+        assert_eq!(over(&[512], 256), 1);
+    }
 
     /// Send memory grows by doubles to 256 MiB, then by 256 MiB.
     #[test]
